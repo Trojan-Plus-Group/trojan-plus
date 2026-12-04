@@ -102,8 +102,8 @@ Each side controls only what it sends, so set the same value on both peers when 
 
 `quic.prefer_ipv6` defaults to `true`. On each connection attempt, the client
 resolves the server again. When both address families are available, it prefers
-IPv6 only if a UDP route lookup (no packet sent) selects a source that is not
-unspecified, loopback, link-local, or IPv4-mapped. After three consecutive IPv6
+IPv6 only if a UDP route lookup (no packet sent) selects a global unicast IPv6
+source (2000::/3). After three consecutive IPv6
 handshake timeouts or immediate send failures before handshake completion, the
 client prefers IPv4 until the client restarts. A successful IPv6 handshake
 clears failures before that threshold. Set `prefer_ipv6` to `false` to prefer
