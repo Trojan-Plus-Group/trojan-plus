@@ -51,6 +51,7 @@ template<class T> auto bind_mem_alloc(T fn) { return fn; }
 }
 struct Log { enum { INFO, WARN, ALL }; };
 void _log_with_date_time(const std::string&, int) {}
+std::string format_ip_endpoint(const boost::asio::ip::udp::endpoint&) { return {}; }
 using ngtcp2_ssize = int64_t;
 using ngtcp2_tstamp = uint64_t;
 struct ngtcp2_conn {};
@@ -106,6 +107,8 @@ struct QuicEndpoint : std::enable_shared_from_this<QuicEndpoint> {
     int m_local_endpoint{0};
     struct Queue {
         std::vector<int> pending{1};
+        bool disabled{false};
+        int fallback_errno{0};
         bool full() const { return !pending.empty(); }
         void clear() { pending.clear(); }
     } m_aggregate_queue;
@@ -117,6 +120,10 @@ struct QuicEndpoint : std::enable_shared_from_this<QuicEndpoint> {
     bool udp_gso_enabled() const { return true; }
     bool aggregate_capacity(QuicConnection&);
     void stop();
+    void close_socket();
+    uint64_t m_socket_generation{0};
+    bool m_send_wait{false}, m_udp_gso{true};
+    std::vector<int> m_send_errors;
     auto& io_context() { return io; }
     struct Buffer {
         std::vector<uint8_t> bytes = std::vector<uint8_t>(65536);
@@ -229,6 +236,7 @@ ngtcp2_ssize ngtcp2_conn_write_aggregate_pkt(ngtcp2_conn* conn, ngtcp2_path* pat
     dispatch = dispatch[:dispatch.index('    _log_with_date_time("send_stream_data_impl enter:')]
     program += dispatch + '    return -1;\n}\n'
     program += method(endpoint, 'void QuicEndpoint::stop(')
+    program += method(endpoint, 'void QuicEndpoint::close_socket(')
     program += method(endpoint, 'bool QuicEndpoint::aggregate_capacity(')
     program += method(client, 'void QuicClientEndpoint::stop(')
     program += r'''

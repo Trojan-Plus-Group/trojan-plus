@@ -46,6 +46,7 @@
     },
     "quic": {
         "enabled": false,
+        "prefer_ipv6": true,
         "alpn_token": "h3"
     }
 }

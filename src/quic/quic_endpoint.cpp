@@ -10,6 +10,7 @@
 
 #include "quic_endpoint.h"
 
+#include <boost/asio/ip/v6_only.hpp>
 #include <boost/asio/socket_base.hpp>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
@@ -103,18 +104,31 @@ void QuicEndpoint::open_socket(const boost::asio::ip::udp::endpoint& bind_ep,
 
     android_protect_socket(static_cast<int>(m_socket.native_handle()));
 
+    if (bind_ep.address().is_v6() && m_config.get_run_type() == Config::SERVER) {
+        m_socket.set_option(boost::asio::ip::v6_only(m_config.get_tcp().ipv6_only), ec);
+        if (ec) {
+            _log_with_date_time("QuicEndpoint: set IPV6_V6ONLY failed: " +
+                                tp::string(ec.message().c_str()), Log::ERROR);
+            close_socket();
+            return;
+        }
+    }
+
     m_socket.bind(bind_ep, ec);
     if (ec) {
-        _log_with_date_time("QuicEndpoint: socket.bind " +
-                            tp::string(bind_ep.address().to_string().c_str()) + ":" +
-                            tp::to_string(bind_ep.port()) + " failed: " +
-                            tp::string(ec.message().c_str()),
-                            Log::ERROR);
+        _log_with_date_time("QuicEndpoint: socket.bind " + format_ip_endpoint(bind_ep) + " failed: " +
+                            tp::string(ec.message().c_str()), Log::ERROR);
+        close_socket();
         return;
     }
 
     // Query after bind to retain the actual port for ephemeral binds.
     m_local_endpoint = m_socket.local_endpoint(ec);
+    if (ec) {
+        _log_with_date_time("QuicEndpoint: local_endpoint failed: " + tp::string(ec.message().c_str()), Log::ERROR);
+        close_socket();
+        return;
+    }
 
     m_udp_gso = m_config.get_quic().udp_gso && quic_udp_gso::platform_supported() &&
                 quic_udp_gso::probe(m_socket.native_handle());
@@ -172,12 +186,12 @@ void QuicEndpoint::open_socket(const boost::asio::ip::udp::endpoint& bind_ep,
         _log_with_date_time("QuicEndpoint: set non-blocking failed: " +
                                 tp::string(non_blocking_ec.message().c_str()),
                             Log::ERROR);
+        close_socket();
         return;
     }
 
-    _log_with_date_time("QuicEndpoint: bound UDP " +
-                            tp::string(bind_ep.address().to_string().c_str()) + ":" +
-                            tp::to_string(bind_ep.port()) + " buffers requested recv=" +
+    _log_with_date_time("QuicEndpoint: bound UDP " + format_ip_endpoint(m_local_endpoint) +
+                            " buffers requested recv=" +
                             tp::to_string(q.recv_buffer_size) + " send=" +
                             tp::to_string(q.send_buffer_size) + " actual recv=" +
                             (recv_get_ec ? tp::string("unknown")
@@ -194,8 +208,8 @@ void QuicEndpoint::async_recv() {
     }
     auto self = shared_from_this();
     m_socket.async_wait(boost::asio::ip::udp::socket::wait_read,
-        [self, this](boost::system::error_code ec) {
-            if (ec || !m_running) return;
+        tp::bind_mem_alloc([self, this, generation = m_socket_generation](boost::system::error_code ec) {
+            if (ec || !m_running || generation != m_socket_generation) return;
             bool need_flush = false;
 
 
@@ -251,10 +265,10 @@ void QuicEndpoint::async_recv() {
                 on_pump_write(FUNC_NAME);
             }
 
-            if (m_running) {
+            if (m_running && generation == m_socket_generation) {
                 async_recv();
             }
-    });
+    }));
 }
 
 void QuicEndpoint::stop() {
@@ -285,9 +299,20 @@ void QuicEndpoint::stop() {
         }
     }
 #endif
+    close_socket();
+}
+
+void QuicEndpoint::close_socket() {
+    // A ready handler can still be queued when close cancels pending waits.
+    ++m_socket_generation;
     auto waiters = std::move(m_aggregate_waiters);
     m_aggregate_waiters.clear();
     m_aggregate_queue.clear();
+    m_aggregate_queue.disabled = false;
+    m_aggregate_queue.fallback_errno = 0;
+    m_send_errors.clear();
+    m_send_wait = false;
+    m_udp_gso = false;
     m_send_retry.cancel();
     boost::system::error_code ec;
     if (m_socket.is_open()) {
@@ -323,9 +348,12 @@ bool QuicEndpoint::send_packet(const boost::asio::ip::udp::endpoint& dest,
     boost::system::error_code ec;
     auto sent = m_socket.send_to(boost::asio::buffer(data, len), dest, 0, ec);
     if (ec) {
-        _log_with_date_time("QuicEndpoint::send_packet to " + dest.address().to_string() + ":" +
-                               tp::to_string(dest.port()) + " failed: " + tp::string(ec.message().c_str()),
-                            Log::WARN);
+        _log_with_date_time("QuicEndpoint::send_packet to " + format_ip_endpoint(dest) +
+                            " failed: " + tp::string(ec.message().c_str()), Log::WARN);
+        if (ec != boost::asio::error::would_block && ec != boost::asio::error::try_again &&
+            ec != boost::asio::error::interrupted && ec != boost::asio::error::no_buffer_space) {
+            on_send_error(dest, ec);
+        }
         return false;
     }
     return sent == len;
@@ -362,7 +390,9 @@ void QuicEndpoint::send_aggregate(const boost::asio::ip::udp::endpoint& dest,
 
 void QuicEndpoint::drain_aggregates() {
     if (m_send_wait || !m_socket.is_open()) return;
-    const int error = m_aggregate_queue.drain(m_socket.native_handle(), [this](int send_error) {
+    const int error = m_aggregate_queue.drain_with_status(m_socket.native_handle(), [this](int send_error, bool failed) {
+        if (failed) on_send_error(m_aggregate_queue.pending.front().dest,
+                                  {send_error, boost::system::system_category()});
         auto found = std::find_if(m_send_errors.begin(), m_send_errors.end(),
                                   [send_error](const SendError& entry) { return entry.error == send_error; });
         if (found == m_send_errors.end()) {
@@ -387,7 +417,8 @@ void QuicEndpoint::drain_aggregates() {
         m_send_wait = true;
         m_send_retry.expires_after(std::chrono::milliseconds(m_aggregate_queue.retry_delay_ms()));
         m_send_retry.async_wait(tp::bind_mem_alloc(
-            [this, self = shared_from_this()](boost::system::error_code ec) {
+            [this, self = shared_from_this(), generation = m_socket_generation](boost::system::error_code ec) {
+                if (generation != m_socket_generation) return;
                 m_send_wait = false;
                 if (!ec && m_running) drain_aggregates();
             }));
@@ -396,7 +427,8 @@ void QuicEndpoint::drain_aggregates() {
     if (quic_udp_gso::would_block(error)) {
         m_send_wait = true;
         m_socket.async_wait(boost::asio::ip::udp::socket::wait_write,
-            tp::bind_mem_alloc([this, self = shared_from_this()](boost::system::error_code wait_ec) {
+            tp::bind_mem_alloc([this, self = shared_from_this(), generation = m_socket_generation](boost::system::error_code wait_ec) {
+                if (generation != m_socket_generation) return;
                 m_send_wait = false;
                 if (!wait_ec) drain_aggregates();
             }));

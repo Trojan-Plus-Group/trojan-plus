@@ -55,9 +55,7 @@ void QuicServerEndpoint::start() {
 
     m_running = true;
     async_recv();
-    _log_with_date_time("QuicServerEndpoint: listening on UDP " + m_config.get_local_addr() + ":" +
-                            tp::to_string(m_config.get_local_port()),
-                        Log::INFO);
+    _log_with_date_time("QuicServerEndpoint: listening on UDP " + format_ip_endpoint(local_endpoint()), Log::INFO);
 }
 
 void QuicServerEndpoint::stop() {
@@ -123,8 +121,7 @@ void QuicServerEndpoint::send_stateless_reset(const uint8_t* dcid, std::size_t d
     tp::string dcid_hex = dcid_key(dcid, dcidlen);
     _log_with_date_time(
         "QuicServerEndpoint: sending Stateless Reset for unknown CID " + dcid_hex +
-            " to " + tp::string(dest.address().to_string().c_str()) + ":" +
-            tp::to_string(dest.port()),
+            " to " + format_ip_endpoint(dest),
         Log::INFO);
     send_packet(dest, buf, static_cast<std::size_t>(nwrite));
 }

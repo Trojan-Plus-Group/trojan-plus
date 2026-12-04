@@ -78,6 +78,8 @@ class Service {
     SendingDataAllocator m_sending_data_allocator;
 
 #ifdef ENABLE_QUIC
+    // Shared by replacement endpoints on this Service's io_context thread.
+    std::shared_ptr<QuicAddressPreference> m_quic_address_preference;
     std::shared_ptr<QuicTlsCtx> m_quic_tls_ctx;
     std::shared_ptr<QuicServerEndpoint> m_quic_server;
     std::shared_ptr<QuicClientEndpoint> m_quic_client;

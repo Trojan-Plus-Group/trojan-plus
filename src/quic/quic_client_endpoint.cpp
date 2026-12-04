@@ -12,37 +12,49 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
 
 #include <boost/asio/ip/address.hpp>
 #include <cstddef>
 
 #include "core/config.h"
 #include "core/log.h"
+#include "platform_exports.h"
+#include "quic_address_preference.h"
 #include "quic_tls_ctx.h"
 
+namespace {
+using boost::asio::ip::udp;
+
+bool has_ipv6_route(boost::asio::io_context& io, const udp::endpoint& peer) {
+    // An unconnected bind can succeed without a usable IPv6 source. UDP
+    // connect asks the kernel to select a route without transmitting anything.
+    boost::system::error_code ec;
+    udp::socket probe(io);
+    probe.open(udp::v6(), ec);
+    if (ec) return false;
+    android_protect_socket(static_cast<int>(probe.native_handle()));
+    probe.connect(peer, ec);
+    if (ec) return false;
+    auto source = probe.local_endpoint(ec).address();
+    if (ec || !source.is_v6()) return false;
+    const auto v6 = source.to_v6();
+    return !v6.is_unspecified() && !v6.is_loopback() && !v6.is_link_local() && !v6.is_v4_mapped();
+}
+} // namespace
+
 QuicClientEndpoint::QuicClientEndpoint(
-  boost::asio::io_context& io_ctx, const Config& config, std::shared_ptr<QuicTlsCtx> tls_ctx)
-    : QuicEndpoint(io_ctx, config, std::move(tls_ctx)), m_retry_timer(io_ctx), m_handshake_timer(io_ctx),
-      m_probe_timer(io_ctx) {}
+  boost::asio::io_context& io_ctx, const Config& config, std::shared_ptr<QuicTlsCtx> tls_ctx,
+  std::shared_ptr<QuicAddressPreference> address_preference)
+    : QuicEndpoint(io_ctx, config, std::move(tls_ctx)), m_address_preference(std::move(address_preference)),
+      m_retry_timer(io_ctx), m_handshake_timer(io_ctx), m_probe_timer(io_ctx) {}
 
 void QuicClientEndpoint::start() {
     if (m_running) {
         return;
     }
 
-    // Bind to an ephemeral local UDP port.
-    boost::asio::ip::udp::endpoint bind_ep(boost::asio::ip::udp::v4(), 0);
-    open_socket(bind_ep, false);
-    if (!m_socket.is_open()) {
-        return;
-    }
-
     m_running = true;
-    async_recv();
-    _log_with_date_time("QuicClientEndpoint: ready (server " + m_config.get_remote_addr() + ":" +
-                          tp::to_string(m_config.get_remote_port()) + ")",
-      Log::INFO);
-
     connect_to_server();
 }
 
@@ -66,7 +78,7 @@ void QuicClientEndpoint::stop() {
 
 void QuicClientEndpoint::connect_to_server() {
     if (m_conn && m_conn->is_closed()) {
-        m_conn.reset();
+        retire_closed_connection();
     }
     if (m_connecting || m_conn) {
         return;
@@ -78,18 +90,52 @@ void QuicClientEndpoint::connect_to_server() {
     auto resolver = TP_MAKE_SHARED(boost::asio::ip::udp::resolver, m_io_context);
     resolver->async_resolve(tp::string(m_config.get_remote_addr().c_str()),
       tp::to_string(m_config.get_remote_port()).c_str(),
-      [this, self, resolver](
-        const boost::system::error_code& ec, boost::asio::ip::udp::resolver::results_type results) {
+      tp::bind_mem_alloc([this, self, resolver](
+        const boost::system::error_code& ec, udp::resolver::results_type results) {
           m_connecting = false;
-          if (ec || !m_running) {
+          if (!m_running) return;
+          if (ec) {
               _log_with_date_time(
                 "QuicClientEndpoint: server resolve failed: " + tp::string(ec.message().c_str()), Log::WARN);
               mark_unreachable();
               return;
           }
-          m_server_ep = results.begin()->endpoint();
+          tp::vector<udp::endpoint> ipv4, ipv6;
+          for (const auto& entry : results) {
+              const auto ep = entry.endpoint();
+              if (ep.address().is_v4()) ipv4.push_back(ep);
+              else if (!ep.address().to_v6().is_v4_mapped()) ipv6.push_back(ep);
+          }
+          if (ipv4.empty() && ipv6.empty()) {
+              _log_with_date_time("QuicClientEndpoint: no native server address", Log::WARN);
+              mark_unreachable();
+              return;
+          }
+          auto candidate = ipv6.begin();
+          const auto choice = m_address_preference->choose(m_config.get_quic().prefer_ipv6,
+            !ipv4.empty(), !ipv6.empty(), [&] {
+                candidate = std::find_if(ipv6.begin(), ipv6.end(), [this](const auto& ep) {
+                    return has_ipv6_route(m_io_context, ep);
+                });
+                return candidate != ipv6.end();
+            });
+          const auto peer = choice.ipv6 ? (candidate == ipv6.end() ? ipv6.front() : *candidate) : ipv4.front();
+          _log_with_date_time("QuicClientEndpoint: connecting to " + format_ip_endpoint(peer) +
+                              " (" + choice.reason + ")", Log::INFO);
 
-          m_conn = TP_MAKE_SHARED(QuicConnection, *this, m_tls_ctx, m_server_ep);
+          if (!m_socket.is_open() || local_endpoint().protocol() != peer.protocol()) {
+              if (m_socket.is_open()) close_socket();
+              open_socket(udp::endpoint(peer.protocol(), 0), false);
+              if (!m_socket.is_open()) {
+                  mark_unreachable();
+                  return;
+              }
+              async_recv();
+          }
+
+          m_send_failure_pending = false;
+          m_handshake_timeout_pending = false;
+          m_conn = TP_MAKE_SHARED(QuicConnection, *this, m_tls_ctx, peer);
 
           // Old connections may finish callbacks after reconnect and stream ID reuse.
           std::weak_ptr<QuicConnection> weak_conn = m_conn;
@@ -107,9 +153,11 @@ void QuicClientEndpoint::connect_to_server() {
 
           // On handshake completion, fulfil deferred stream-open requests.
            m_conn->on_handshake_completed_cb = [this, self, weak_conn]() {
-              if (weak_conn.lock() != m_conn || !m_running) {
-                  return;
-              }
+               auto conn = weak_conn.lock();
+               if (!conn || conn != m_conn || !m_running) {
+                   return;
+               }
+               if (conn->peer().address().is_v6()) m_address_preference->ipv6_succeeded();
                m_handshake_timer.cancel();
                m_known_unreachable = false;
                drain_pending_stream_opens();
@@ -136,29 +184,58 @@ void QuicClientEndpoint::connect_to_server() {
               if (!keep_alive || m_conn.get() != conn) {
                   return;
               }
-              m_conn.reset();
-              mark_unreachable();
+              mark_unreachable(retire_closed_connection());
           };
 
-           if (!m_conn->init_client(local_endpoint(), m_server_ep)) {
+           auto conn = m_conn;
+           if (!conn->init_client(local_endpoint(), peer)) {
                _log_with_date_time("QuicClientEndpoint: init_client failed", Log::ERROR);
-               m_conn = nullptr;
-               mark_unreachable();
+               if (conn == m_conn) {
+                   m_conn.reset();
+                   mark_unreachable();
+               }
                return;
            }
 
            auto timeout_seconds = std::max(1, m_config.get_tcp().connect_time_out);
            m_handshake_timer.expires_after(std::chrono::seconds(timeout_seconds));
-           m_handshake_timer.async_wait([this, self, weak_conn](const boost::system::error_code& timer_ec) {
-               if (timer_ec || !m_running || !m_conn || weak_conn.lock() != m_conn || m_conn->is_handshake_done()) {
+           m_handshake_timer.async_wait(tp::bind_mem_alloc([this, self, weak_conn](const boost::system::error_code& ec) {
+               auto conn = weak_conn.lock();
+               if (ec || !m_running || !conn || conn != m_conn || conn->is_closed() || conn->is_handshake_done()) {
                    return;
                }
                _log_with_date_time("QuicClientEndpoint: handshake timeout", Log::WARN);
-               auto conn = m_conn;
+               m_handshake_timeout_pending = true;
                conn->close();
-           });
+           }));
 
-      });
+      }));
+}
+
+bool QuicClientEndpoint::retire_closed_connection() {
+    auto conn = std::move(m_conn);
+    const bool send_failure = std::exchange(m_send_failure_pending, false);
+    const bool timeout = std::exchange(m_handshake_timeout_pending, false) || conn->handshake_timed_out();
+    if (conn->is_handshake_done() || !conn->peer().address().is_v6() || (!send_failure && !timeout)) return false;
+
+    const auto failure = m_address_preference->ipv6_failed();
+    if (failure == QuicAddressPreference::Failure::fallback) {
+        _log_with_date_time("QuicClientEndpoint: IPv6 failed 3 times, using IPv4 when available", Log::INFO);
+    }
+    // Bound fast retries even when an IPv6-only destination cannot switch families.
+    return send_failure && failure != QuicAddressPreference::Failure::already_sticky;
+}
+
+void QuicClientEndpoint::on_send_error(const udp::endpoint& dest, const boost::system::error_code& ec) {
+    auto conn = m_conn;
+    if (!m_running || !dest.address().is_v6() || !conn || dest != conn->peer() ||
+        conn->is_closed() || conn->is_handshake_done() || m_send_failure_pending) return;
+    m_send_failure_pending = true;
+    _log_with_date_time("QuicClientEndpoint: IPv6 handshake send failed: " + tp::string(ec.message().c_str()), Log::INFO);
+    // Don't close inside ngtcp2's write stack or while draining the UDP queue.
+    boost::asio::post(m_io_context, tp::bind_mem_alloc([this, self = shared_from_this(), conn] {
+        if (m_running && conn == m_conn && !conn->is_handshake_done()) conn->close();
+    }));
 }
 
 void QuicClientEndpoint::on_packet(const uint8_t* data, std::size_t len, const boost::asio::ip::udp::endpoint& src) {
@@ -309,7 +386,7 @@ void QuicClientEndpoint::fail_all_pending_streams() {
     }
 }
 
-void QuicClientEndpoint::mark_unreachable() {
+void QuicClientEndpoint::mark_unreachable(bool immediate) {
     if (m_probing && m_running) {
         m_recovering = m_config.get_quic().retry_connect_timeout_ms != 0;
         _log_with_date_time("QuicClientEndpoint: dead connection: closed during PING probe", Log::INFO);
@@ -333,15 +410,15 @@ void QuicClientEndpoint::mark_unreachable() {
         return;
     }
     auto self = shared_from_this();
-    m_retry_timer.expires_after(std::chrono::milliseconds(retry_ms));
-    m_retry_timer.async_wait([this, self](const boost::system::error_code& ec) {
+    m_retry_timer.expires_after(std::chrono::milliseconds(immediate ? 0 : retry_ms));
+    m_retry_timer.async_wait(tp::bind_mem_alloc([this, self](const boost::system::error_code& ec) {
         if (ec || !m_running) {
             return;
         }
         _log_with_date_time("QuicClientEndpoint: retrying QUIC connection to " + m_config.get_remote_addr(), Log::INFO);
         m_known_unreachable = false;
         connect_to_server();
-    });
+    }));
 }
 
 QuicClientEndpoint::PendingStreamOpenId QuicClientEndpoint::open_bidi_stream(
