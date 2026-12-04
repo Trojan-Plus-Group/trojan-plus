@@ -176,6 +176,10 @@ template <class Container> class Queue {
     // 0: drained; EAGAIN/ENOBUFS: keep bytes and retry later.
     int drain(std::intptr_t fd) { return drain(fd, [](int) {}); }
     template <class OnError> int drain(std::intptr_t fd, OnError on_error) {
+        return drain_with_status(fd, [&](int error, bool) { on_error(error); });
+    }
+    // Distinguish dropped datagrams from offload errors recovered by plain sends.
+    template <class OnError> int drain_with_status(std::intptr_t fd, OnError on_error) {
         while (!pending.empty()) {
             auto& p = pending.front();
             const auto remaining = p.bytes.size() - p.offset;
@@ -205,7 +209,7 @@ template <class Container> class Queue {
                 }
                 if (no_buffers(error)) {
                     if (++enobufs_count < 8) return error;
-                    on_error(error);
+                    on_error(error, false);
 #if defined(TROJAN_QUIC_STATS_LAYOUT) || TROJAN_QUIC_STATS
                     ++enobufs_drops;
 #endif
@@ -226,7 +230,7 @@ template <class Container> class Queue {
                         ++fallback_activations;
                         ++fallback_datagrams;
 #endif
-                        on_error(error);
+                        on_error(error, false);
                     } else {
                         if (plain < 0 && would_block(errno)) {
 #if defined(TROJAN_QUIC_STATS_LAYOUT) || TROJAN_QUIC_STATS
@@ -240,21 +244,21 @@ template <class Container> class Queue {
                             ++enobufs_drops;
 #endif
                         }
-                        on_error(plain < 0 ? errno : EIO);
+                        on_error(plain < 0 ? errno : EIO, plain >= 0 || !no_buffers(errno));
                         pending.pop_front();
                         split = false;
                         enobufs_count = 0;
                     }
                     continue;
                 }
-                on_error(error);
+                on_error(error, !gso || !message_too_large(error));
                 if (gso && message_too_large(error)) {
                     split = true;
                     continue;
                 }
             } else if (static_cast<std::size_t>(n) != length) {
                 // Datagram sends are atomic. Never replay a successful prefix.
-                on_error(EIO);
+                on_error(EIO, true);
             } else {
                 enobufs_count = 0;
 #if defined(TROJAN_QUIC_STATS_LAYOUT) || TROJAN_QUIC_STATS

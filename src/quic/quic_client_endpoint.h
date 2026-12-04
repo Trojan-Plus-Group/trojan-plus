@@ -17,6 +17,7 @@
 #include "quic_connection.h"
 #include "quic_endpoint.h"
 
+class QuicAddressPreference;
 class ReadBufWithGuard;
 
 // Client-side QUIC endpoint. Maintains one QuicConnection to the trojan
@@ -27,7 +28,8 @@ class QuicClientEndpoint : public QuicEndpoint {
     using IoHandler = std::function<void(boost::system::error_code, std::size_t)>;
 
     QuicClientEndpoint(boost::asio::io_context& io_ctx, const Config& config,
-                       std::shared_ptr<QuicTlsCtx> tls_ctx);
+                       std::shared_ptr<QuicTlsCtx> tls_ctx,
+                       std::shared_ptr<QuicAddressPreference> address_preference);
 
     void start() override;
     void stop() override;
@@ -61,20 +63,23 @@ class QuicClientEndpoint : public QuicEndpoint {
     }
 
     [[nodiscard]] bool is_known_unreachable() const { return m_known_unreachable; }
-    void mark_unreachable();
+    void mark_unreachable(bool immediate = false);
 
   protected:
     void on_packet(const uint8_t* data, std::size_t len,
                    const boost::asio::ip::udp::endpoint& src) override;
     void on_pump_write(const char* debug_path) override;
+    void on_send_error(const boost::asio::ip::udp::endpoint& dest, const boost::system::error_code& ec) override;
 
   private:
     void connect_to_server();
+    bool retire_closed_connection();
     void drain_pending_stream_opens();
     void fail_all_pending_streams();
     bool gate_stale_connection();
     void finish_probe();
 
+    std::shared_ptr<QuicAddressPreference> m_address_preference;
     std::shared_ptr<QuicConnection> m_conn;
     bool m_known_unreachable{false};
     bool m_connecting{false};
@@ -100,7 +105,8 @@ class QuicClientEndpoint : public QuicEndpoint {
     tp::deque<PendingStreamOpen> m_pending_stream_opens;
     PendingStreamOpenId m_next_pending_stream_open_id{1};
 
-    boost::asio::ip::udp::endpoint m_server_ep;
+    bool m_send_failure_pending{false};
+    bool m_handshake_timeout_pending{false};
 };
 
 #endif // _QUIC_CLIENT_ENDPOINT_H_

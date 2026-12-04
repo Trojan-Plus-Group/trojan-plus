@@ -28,6 +28,7 @@ def main():
 namespace tp { using string = std::string; using std::to_string; }
 struct Log { enum { INFO }; };
 void _log_with_date_time(const std::string&, int) {}
+std::string format_ip_endpoint(const boost::asio::ip::udp::endpoint&) { return {}; }
 struct ngtcp2_path_storage { int path; };
 struct ngtcp2_pkt_info {};
 struct ngtcp2_ccerr { int type; uint64_t error_code; size_t reasonlen; const char* reason; };

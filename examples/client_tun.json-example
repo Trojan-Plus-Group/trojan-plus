@@ -42,7 +42,8 @@
         "pipeline_proxy_icmp": false
     },
     "quic": {
-        "enabled": false
+        "enabled": false,
+        "prefer_ipv6": true
     },
     "tun": {
         "tun_name": "tun0",

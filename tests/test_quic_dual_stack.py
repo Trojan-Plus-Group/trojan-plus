@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Check QUIC family selection. Pass BINARY to also run integration.
+
+In a privileged container, add fd42:7470::1/128 to lo and configure /etc/hosts:
+    127.0.0.1 quic-dual-stack.test quic-dual-loopback.test
+    ::1 quic-dual-loopback.test
+    fd42:7470::1 quic-dual-stack.test
+Integration also needs ip6tables for the local send-error fixture.
+Set QV6_LOG_DIR to keep evidence outside the repository.
+"""
+import contextlib
+from datetime import datetime
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "tests/LinuxFullTest/config"
+ULA = "fd42:7470::1"
+HOST = "quic-dual-stack.test"
+LOOPBACK_HOST = "quic-dual-loopback.test"
+PAYLOAD = b"QUIC dual-stack response\n" * 1024
+
+
+def unit(work):
+    # Pin ownership and both creation sites: replacing an endpoint must not start a new run.
+    service = (ROOT / "src/core/service.h").read_text()
+    creation = (ROOT / "src/core/service.cpp").read_text()
+    assert "std::shared_ptr<QuicAddressPreference> m_quic_address_preference;" in service, (
+        "IPv6 fallback state must belong to one Service run"
+    )
+    assert creation.count("m_quic_tls_ctx, m_quic_address_preference)") == 2
+    # Compile the production parser assignment and policy with both config values.
+    source = (ROOT / "src/core/config.cpp").read_text()
+    assignment = next(line for line in source.splitlines() if 'quic.prefer_ipv6 ' in line)
+    cpp = work / "preference.cpp"
+    cpp.write_text(r'''
+#include <boost/property_tree/json_parser.hpp>
+#include <cassert>
+#include <sstream>
+#include "quic/quic_address_preference.h"
+
+bool parse(const char* json) {
+    boost::property_tree::ptree tree;
+    std::istringstream input(json);
+    boost::property_tree::read_json(input, tree);
+    struct { bool prefer_ipv6; } quic{};
+    PARSE
+    return quic.prefer_ipv6;
+}
+
+int main() {
+    const bool preferred = parse("{}");
+    const bool disabled = parse(R"({"quic":{"prefer_ipv6":false}})");
+    assert(preferred && !disabled);
+    QuicAddressPreference policy;
+    const auto available = [] { return true; };
+    const auto unavailable = [] { return false; };
+    const auto unused = [] { assert(false); return false; };
+    assert(policy.choose(preferred, true, true, available).ipv6);
+    assert(!policy.choose(preferred, true, true, unavailable).ipv6);
+    assert(!policy.choose(disabled, true, true, unused).ipv6);
+    assert(!policy.choose(preferred, true, false, unused).ipv6);
+    assert(policy.choose(disabled, false, true, unavailable).ipv6);
+    using Failure = QuicAddressPreference::Failure;
+    assert(policy.ipv6_failed() == Failure::counted && policy.ipv6_failed() == Failure::counted);
+    policy.ipv6_succeeded();
+    assert(policy.ipv6_failed() == Failure::counted && policy.ipv6_failed() == Failure::counted);
+    assert(policy.choose(preferred, true, true, available).ipv6);
+    assert(policy.ipv6_failed() == Failure::fallback && policy.ipv6_failed() == Failure::already_sticky);
+    QuicAddressPreference next_run;
+    assert(next_run.choose(preferred, true, true, available).ipv6);
+    policy.ipv6_succeeded();
+    assert(!policy.choose(preferred, true, true, unused).ipv6);
+    assert(policy.choose(preferred, false, true, unavailable).ipv6);
+}
+'''.replace("PARSE", assignment))
+    exe = work / "preference"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(ROOT / "src"),
+                    str(cpp), "-o", str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
+    print("PASS config default/false and QUIC family preference state")
+
+
+class Target(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(PAYLOAD)))
+        self.end_headers()
+        self.wfile.write(PAYLOAD)
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port(family, address):
+    with socket.socket(family) as listener:
+        listener.bind((address, 0))
+        return listener.getsockname()[1]
+
+
+def wait_log(proc, log, pattern, timeout=10):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        assert proc.poll() is None, f"process exited: {log}"
+        if re.search(pattern, log.read_text(errors="replace")):
+            return
+        threading.Event().wait(0.02)
+    raise AssertionError(f"missing {pattern}: {log}")
+
+
+def fetch(proxy_port, target_port):
+    import socks
+
+    with socks.socksocket() as client:
+        client.set_proxy(socks.SOCKS5, "127.0.0.1", proxy_port)
+        client.settimeout(5)
+        client.connect(("127.0.0.1", target_port))
+        client.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+        with client.makefile("rb") as response:
+            headers, body = response.read().split(b"\r\n\r\n", 1)
+    assert b" 200 " in headers and body == PAYLOAD
+
+
+def integration(binary, work):
+    for host, ipv6 in ((HOST, ULA), (LOOPBACK_HOST, "::1")):
+        addresses = {entry[4][0] for entry in socket.getaddrinfo(host, 0, type=socket.SOCK_DGRAM)}
+        assert {ipv6, "127.0.0.1"} <= addresses
+
+    @contextlib.contextmanager
+    def start(name, config):
+        path, log = work / f"{name}.json", work / f"{name}.log"
+        path.write_text(json.dumps(config))
+        with log.open("wb") as output:
+            proc = subprocess.Popen([binary, "-c", str(path)], stdout=output, stderr=output)
+        try:
+            yield proc, log
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    @contextlib.contextmanager
+    def server(name, address, port, target_port, gso, ipv6_only=False):
+        cfg = json.loads((FIXTURE / "quic_server_config.json").read_text())
+        cfg.update(local_addr=address, local_port=port, remote_port=target_port)
+        cfg["ssl"].update(cert=str(FIXTURE / "server.crt"), key=str(FIXTURE / "server.key"))
+        cfg["tcp"].update(reuse_port=False, ipv6_only=ipv6_only)
+        cfg["quic"].update(udp_gso=gso)
+        with start(name, cfg) as (proc, log):
+            wait_log(proc, log, "QuicServerEndpoint: listening on UDP")
+            yield proc, log
+
+    def client(name, remote, port, gso, quic=True, retry_ms=100, **options):
+        cfg = json.loads((FIXTURE / "quic_client_config.json").read_text())
+        cfg.update(local_port=free_port(socket.AF_INET, "127.0.0.1"), remote_addr=remote, remote_port=port)
+        cfg["ssl"]["cert"] = str(FIXTURE / "server.crt")
+        cfg["tcp"].update(connect_time_out=1)
+        cfg["quic"].update(enabled=quic, debug_disable_tcp=quic, udp_gso=gso,
+                           retry_connect_timeout_ms=retry_ms, **options)
+        return cfg["local_port"], start(name, cfg)
+
+    def transfer(name, remote, port, target_port, srv, gso, peer=None, **options):
+        proxy, running = client(name, remote, port, gso, quic=peer is not None, **options)
+        with running as (proc, log):
+            previous = srv[1].stat().st_size
+            if peer is not None:
+                wait_log(proc, log, "handshake completed \\(role=client")
+            else:
+                wait_log(proc, log, "trojan plus service .* started")
+            fetch(proxy, target_port)
+            text = srv[1].read_bytes()[previous:].decode(errors="replace")
+            if peer is not None:
+                assert f"handshake completed (role=server, peer={peer}:" in text, text
+                assert re.search(r"QuicProxySession: stream \d+ authenticated", text), text
+            else:
+                assert re.search(r"session_id: \d+ authenticated", text), text
+            return log.read_text(errors="replace")
+
+    with http.server.HTTPServer(("127.0.0.1", 0), Target) as target:
+        worker = threading.Thread(target=target.serve_forever)
+        worker.start()
+        try:
+            target_port = target.server_port
+            for gso in (False, True):
+                port = free_port(socket.AF_INET6, "::")
+                with server(f"dual-{gso}", "::", port, target_port, gso) as srv:
+                    text = transfer(f"prefer-{gso}", HOST, port, target_port, srv, gso, f"[{ULA}]")
+                    assert "(prefer_ipv6)" in text
+                    text = transfer(f"prefer4-{gso}", HOST, port, target_port, srv, gso,
+                                    "[::ffff:127.0.0.1]", prefer_ipv6=False)
+                    assert "(prefer_ipv6=false)" in text
+                    text = transfer(f"loopback-{gso}", LOOPBACK_HOST, port, target_port, srv, gso,
+                                    "[::ffff:127.0.0.1]")
+                    assert "(no local IPv6 route)" in text
+                    transfer(f"literal6-{gso}", "::1", port, target_port, srv, gso, "[::1]", prefer_ipv6=False)
+                    transfer(f"tcp4-{gso}", "127.0.0.1", port, target_port, srv, gso)
+                    transfer(f"tcp6-{gso}", "::1", port, target_port, srv, gso)
+                print(f"PASS one :: server transfers over TCP and QUIC on both families (GSO={gso})")
+
+                port = free_port(socket.AF_INET, "127.0.0.1")
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as blackhole:
+                    blackhole.bind((ULA, port))
+                    with server(f"v4-{gso}", "127.0.0.1", port, target_port, gso) as srv:
+                        proxy, running = client(f"fallback-{gso}", HOST, port, gso)
+                        with running as (proc, log):
+                            wait_log(proc, log, r"connecting to \[fd42:7470::1\]")
+                            started = time.monotonic()
+                            wait_log(proc, log, r"handshake completed \(role=client, peer=127\.0\.0\.1:")
+                            elapsed = time.monotonic() - started
+                            text = log.read_text(errors="replace")
+                            assert text.count("QuicClientEndpoint: handshake timeout") == 3, text
+                            assert text.count("IPv6 failed 3 times, using IPv4") == 1, text
+                            assert "(sticky IPv4 fallback)" in text
+                            fetch(proxy, target_port)
+                            wait_log(*srv, r"QuicProxySession: stream \d+ authenticated")
+                print(f"PASS IPv6 blackhole fallback after three timeouts: {elapsed:.3f} s (GSO={gso})")
+
+                # A local reject makes sendto/sendmsg fail without changing routing.
+                port = free_port(socket.AF_INET, "127.0.0.1")
+                rule = ["OUTPUT", "-d", ULA, "-p", "udp", "--dport", str(port), "-j", "REJECT"]
+                subprocess.run(["ip6tables", "-I", *rule], check=True)
+                try:
+                    with server(f"reject-v4-{gso}", "127.0.0.1", port, target_port, gso) as srv:
+                        proxy, running = client(f"reject-{gso}", HOST, port, gso, retry_ms=30_000)
+                        with running as (proc, log):
+                            wait_log(proc, log, r"handshake completed \(role=client, peer=127\.0\.0\.1:", timeout=5)
+                            text = log.read_text(errors="replace")
+                            assert text.count("IPv6 handshake send failed:") == 3, text
+                            assert "handshake timeout" not in text, text
+                            assert text.count("IPv6 failed 3 times, using IPv4") == 1, text
+                            fetch(proxy, target_port)
+                            wait_log(*srv, r"QuicProxySession: stream \d+ authenticated")
+                    _, running = client(f"reject-v6-only-{gso}", ULA, port, gso, retry_ms=1000)
+                    with running as (proc, log):
+                        wait_log(proc, log, "IPv6 failed 3 times, using IPv4")
+                        wait_log(proc, log, r"(\(server has no A\)[\s\S]*?){6}", timeout=8)
+                        attempts = [datetime.fromisoformat(line.split("]", 1)[0][1:])
+                                    for line in log.read_text(errors="replace").splitlines()
+                                    if "(server has no A)" in line]
+                        # Attempts 1–4 may be immediate; 5 and 6 must honor retry_ms.
+                        gaps = [(attempts[i] - attempts[i - 1]).total_seconds() for i in (4, 5)]
+                        assert min(gaps) >= 0.9, f"IPv6-only retry loop: gaps {gaps}; {log}"
+                    print(f"PASS IPv6-only send errors use configured retry delay after threshold (GSO={gso})")
+                finally:
+                    subprocess.run(["ip6tables", "-D", *rule], check=True)
+                print(f"PASS three immediate IPv6 send failures bypass 30 s retry delay (GSO={gso})")
+
+            port = free_port(socket.AF_INET6, "::")
+            with server("v6-only", "::", port, target_port, False, ipv6_only=True) as srv:
+                transfer("v6-only-client", "::1", port, target_port, srv, False, "[::1]")
+                with socket.socket() as tcp:
+                    tcp.settimeout(1)
+                    assert tcp.connect_ex(("127.0.0.1", port)) != 0
+                _, running = client("v6-only-reject4", "127.0.0.1", port, False)
+                with running as (proc, log):
+                    wait_log(proc, log, "QuicClientEndpoint: handshake timeout")
+                    assert "handshake completed" not in log.read_text(errors="replace")
+                assert "::ffff:" not in srv[1].read_text(errors="replace")
+            print("PASS tcp.ipv6_only rejects IPv4 over TCP and QUIC")
+        finally:
+            target.shutdown()
+            worker.join()
+
+
+def main():
+    # ponytail: keep privileged IPv6 and hosts setup in the container command.
+    work = Path(tempfile.mkdtemp(prefix="quic-dual-stack-", dir=os.environ.get("QV6_LOG_DIR")))
+    print(f"Artifacts: {work}")
+    unit(work)
+    if len(sys.argv) > 1:
+        integration(str(Path(sys.argv[1]).resolve()), work)
+
+
+if __name__ == "__main__":
+    main()

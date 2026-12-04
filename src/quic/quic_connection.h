@@ -130,6 +130,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection> {
 
     [[nodiscard]] bool is_closed() const { return m_closed; }
     [[nodiscard]] bool is_handshake_done() const { return m_handshake_done; }
+    [[nodiscard]] bool handshake_timed_out() const { return m_handshake_timed_out; }
     [[nodiscard]] const boost::asio::ip::udp::endpoint& peer() const { return m_peer; }
     [[nodiscard]] ngtcp2_conn* native_handle() const { return m_conn; }
 
@@ -281,6 +282,7 @@ class QuicConnection : public std::enable_shared_from_this<QuicConnection> {
     bool m_shutdown_pending{false};
     unsigned m_callback_depth{0};
     bool m_handshake_done{false};
+    bool m_handshake_timed_out{false};
     bool m_is_server{false};
     ConnType m_conn_type{ConnType::unknown};
     uint64_t m_last_timer_expiry{0};

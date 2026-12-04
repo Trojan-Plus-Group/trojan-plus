@@ -73,7 +73,9 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
   protected:
     void derive_stateless_reset_secret();
     void open_socket(const boost::asio::ip::udp::endpoint& bind_ep, bool reuse_port);
+    void close_socket();
     void async_recv();
+    virtual void on_send_error(const boost::asio::ip::udp::endpoint&, const boost::system::error_code&) {}
     virtual void on_packet(const uint8_t* data, std::size_t len,
                            const boost::asio::ip::udp::endpoint& src) = 0;
     virtual void on_pump_write(const char* debug_path) = 0;
@@ -108,6 +110,7 @@ class QuicEndpoint : public std::enable_shared_from_this<QuicEndpoint> {
     uint64_t m_zero_port_drops{0};
 #endif
     bool m_send_wait{false};
+    uint64_t m_socket_generation{0};
     // 256-bit secret randomised once per process lifetime.
     uint8_t m_stateless_reset_secret[kStatelessResetSecretLen];
 };

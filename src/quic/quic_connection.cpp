@@ -195,7 +195,9 @@ static void fill_sockaddr_union(const boost::asio::ip::udp::endpoint& ep,
     } else {
         su.in6.sin6_family = AF_INET6;
         su.in6.sin6_port   = htons(ep.port());
-        auto bytes         = ep.address().to_v6().to_bytes();
+        const auto address = ep.address().to_v6();
+        su.in6.sin6_scope_id = address.scope_id();
+        auto bytes         = address.to_bytes();
         std::memcpy(&su.in6.sin6_addr, bytes.data(), 16);
         len = sizeof(ngtcp2_sockaddr_in6);
     }
@@ -456,8 +458,7 @@ QuicConnection::QuicConnection(QuicEndpoint& endpoint, std::shared_ptr<QuicTlsCt
     )
 #line 313
     _log_with_date_time("QuicConnection: QuicConnection constructed for peer " + 
-                        tp::string(peer.address().to_string().c_str()) + ":" + 
-                        tp::to_string(peer.port()), Log::INFO);
+                        format_ip_endpoint(peer), Log::INFO);
     s_live_count.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -470,14 +471,12 @@ QuicConnection::~QuicConnection() {
     )
 #line 320
     _log_with_date_time("QuicConnection counters peer=" +
-                        tp::string(m_peer.address().to_string().c_str()) + ":" +
-                        tp::to_string(m_peer.port()) + " partial_write_retries=" +
+                        format_ip_endpoint(m_peer) + " partial_write_retries=" +
                         tp::to_string(m_partial_write_retries) + " write_more=" +
                         tp::to_string(m_write_more_count) + " stream_data_blocked=" +
                         tp::to_string(m_stream_data_blocked_count), Log::INFO);
     _log_with_date_time("QuicConnection: ~QuicConnection destructed for peer " + 
-                        tp::string(m_peer.address().to_string().c_str()) + ":" + 
-                        tp::to_string(m_peer.port()), Log::INFO);
+                        format_ip_endpoint(m_peer), Log::INFO);
     if (m_conn) {
         ngtcp2_conn_del(m_conn);
     }
@@ -1051,7 +1050,7 @@ void QuicConnection::pump_write(const char* debug_path) {
             auto* sin6 = reinterpret_cast<sockaddr_in6*>(ps.path.remote.addr);
             boost::asio::ip::address_v6::bytes_type bytes;
             std::memcpy(bytes.data(), &sin6->sin6_addr, 16);
-            dest = boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6(bytes),
+            dest = boost::asio::ip::udp::endpoint(boost::asio::ip::address_v6(bytes, sin6->sin6_scope_id),
                                                   ntohs(sin6->sin6_port));
         }
         QUIC_SEND(dest, m_write_buf.data(), static_cast<std::size_t>(nwrite));
@@ -2046,9 +2045,7 @@ void QuicConnection::close(uint64_t app_error_code) {
     
     
     _log_with_date_time("QuicConnection: closing connection with error code " + 
-                            tp::to_string(app_error_code) + " to peer " + 
-                            tp::string(m_peer.address().to_string().c_str()) + ":" + 
-                            tp::to_string(m_peer.port()),
+                            tp::to_string(app_error_code) + " to peer " + format_ip_endpoint(m_peer),
                         Log::INFO);
 
     if (m_conn && send_available) {
@@ -2095,8 +2092,7 @@ void QuicConnection::on_handshake_completed_impl() {
 
     _log_with_date_time("QuicConnection: handshake completed (role=" +
                             tp::string(m_is_server ? "server" : "client") + ", peer=" +
-                            tp::string(m_peer.address().to_string().c_str()) + ":" +
-                            tp::to_string(m_peer.port()) + ", alpn=" + alpn_str + ")",
+                            format_ip_endpoint(m_peer) + ", alpn=" + alpn_str + ")",
                         Log::INFO);
 
     (void)alpn;
@@ -2171,6 +2167,8 @@ void QuicConnection::reschedule_loss_timer() {
                 "QuicConnection: ngtcp2_conn_handle_expiry: " + tp::string(ngtcp2_strerror(rv)),
                 Log::WARN);
             if (rv == NGTCP2_ERR_IDLE_CLOSE || rv == NGTCP2_ERR_DROP_CONN || rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT) {
+                m_handshake_timed_out = rv == NGTCP2_ERR_HANDSHAKE_TIMEOUT ||
+                                        (rv == NGTCP2_ERR_IDLE_CLOSE && !m_handshake_done);
                 close();
                 return;
             }

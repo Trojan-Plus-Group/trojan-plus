@@ -98,7 +98,20 @@ Each side controls only what it sends, so set the same value on both peers when 
 }
 ```
 
-## QUIC retry and timing
+## QUIC address family and retry
+
+`quic.prefer_ipv6` defaults to `true`. On each connection attempt, the client
+resolves the server again. When both address families are available, it prefers
+IPv6 only if a UDP route lookup (no packet sent) selects a source that is not
+unspecified, loopback, link-local, or IPv4-mapped. After three consecutive IPv6
+handshake timeouts or immediate send failures before handshake completion, the
+client prefers IPv4 until the client restarts. A successful IPv6 handshake
+clears failures before that threshold. Set `prefer_ipv6` to `false` to prefer
+IPv4 from the start. If the server has only IPv6, the client tries it anyway.
+
+This setting affects only the client-to-server QUIC path, not TCP or TUN IPv6
+(`tun.net_ipv6`). Servers ignore it. A server bound to `local_addr` `::` accepts
+both IPv4 and IPv6 over TCP and QUIC unless `tcp.ipv6_only` is `true`.
 
 `quic.retry_connect_timeout_ms` defaults to `1000` milliseconds when omitted.
 Set it explicitly to `0` to disable automatic client reconnection. For example:
@@ -107,6 +120,7 @@ Set it explicitly to `0` to disable automatic client reconnection. For example:
 "quic": {
     "enabled": true,
     "udp_gso": true,
+    "prefer_ipv6": true,
     "retry_connect_timeout_ms": 1000
 }
 ```
@@ -184,7 +198,7 @@ deadlines are checked within one second after resume. Other platforms use
     - `curves`: `ECC` curves to send and use; empty by default to preserve the selected fingerprint. Nonempty `cipher`, `cipher_tls13`, or `curves` overrides the selected defaults and logs one `WARN` per client config load that the fingerprint differs, even when several lists are set.
 - `tcp`: `TCP` specific configurations
     - `prefer_ipv4`: whether to connect to the IPv4 address when a domain has both IPv6 and IPv4 addresses. The default is `false`, which keeps the resolver's first result.
-    - `ipv6_only`: when `local_addr` is IPv6, set `IPV6_V6ONLY` on the TCP listening socket in client, forward, server, and nat modes, and on the UDP listening socket in forward and nat modes. `false` (default) is dual-stack, so an IPv4 client can connect to a listener bound to `::`. `true` accepts IPv6 only. The option is set explicitly and does not follow the kernel `net.ipv6.bindv6only` sysctl.
+    - `ipv6_only`: when `local_addr` is IPv6, set `IPV6_V6ONLY` on the TCP listening socket in client, forward, server, and nat modes, and on the UDP listening socket in forward and nat modes and the QUIC server. `false` (default) is dual-stack, so an IPv4 client can connect to a listener bound to `::`. `true` accepts IPv6 only. The option is set explicitly and does not follow the kernel `net.ipv6.bindv6only` sysctl.
     - `no_delay`: whether to disable Nagle's algorithm
     - `keep_alive`: whether to enable TCP Keep Alive
     - `reuse_port`: whether to enable TCP port reuse (kernel support required). **Best Practice**: Enabling `reuse_port` (SO_REUSEPORT) allows multiple Trojan processes to listen on the same port. The Linux kernel (since 3.9) automatically distributes incoming connections across these processes using a 4-tuple hash, ensuring high performance and scalability on multi-core systems without lock contention. It is recommended to use a modern Linux kernel (4.5+ for enhanced balancing) for optimal results.
@@ -401,7 +415,7 @@ IPv4 keeps the same shape with `iptables`, `ip rule`, and `ip route add local 0.
     - `dhparam`: ignored. A nonempty value logs one warning at config startup: `ssl.dhparam is ignored: FFDHE is not supported`. ECDHE uses `curves`.
 - `tcp`: `TCP` specific configurations
     - `prefer_ipv4`: whether to connect to the IPv4 address when a domain has both IPv6 and IPv4 addresses. The default is `false`, which keeps the resolver's first result, including for TCP outbound connections and UDP associate destinations. Set it to `true` to pick an IPv4 address when one exists.
-    - `ipv6_only`: when `local_addr` is IPv6, set `IPV6_V6ONLY` on the TCP listening socket in client, forward, server, and nat modes, and on the UDP listening socket in forward and nat modes. `false` (default) is dual-stack. `true` accepts IPv6 only. The option is set explicitly and does not follow the kernel `net.ipv6.bindv6only` sysctl.
+    - `ipv6_only`: when `local_addr` is IPv6, set `IPV6_V6ONLY` on the TCP listening socket in client, forward, server, and nat modes, and on the UDP listening socket in forward and nat modes and the QUIC server. `false` (default) is dual-stack. `true` accepts IPv6 only. The option is set explicitly and does not follow the kernel `net.ipv6.bindv6only` sysctl.
     - `no_delay`: whether to disable Nagle's algorithm
     - `keep_alive`: whether to enable TCP Keep Alive
     - `reuse_port`: whether to enable TCP port reuse (kernel support required). **Best Practice**: Enabling `reuse_port` (SO_REUSEPORT) allows multiple Trojan processes to listen on the same port. The Linux kernel (since 3.9) automatically distributes incoming connections across these processes using a 4-tuple hash, ensuring high performance and scalability on multi-core systems without lock contention. It is recommended to use a modern Linux kernel (4.5+ for enhanced balancing) for optimal results.
