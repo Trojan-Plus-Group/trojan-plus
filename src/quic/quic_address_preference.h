@@ -1,6 +1,12 @@
 #ifndef QUIC_ADDRESS_PREFERENCE_H
 #define QUIC_ADDRESS_PREFERENCE_H
 
+#include <boost/asio/ip/address_v6.hpp>
+
+inline bool usable_ipv6_source(const boost::asio::ip::address_v6& source) {
+    return (source.to_bytes()[0] & 0xe0) == 0x20;
+}
+
 class QuicAddressPreference {
   public:
     struct Choice {

@@ -27,8 +27,8 @@ namespace {
 using boost::asio::ip::udp;
 
 bool has_ipv6_route(boost::asio::io_context& io, const udp::endpoint& peer) {
-    // An unconnected bind can succeed without a usable IPv6 source. UDP
-    // connect asks the kernel to select a route without transmitting anything.
+    // UDP connect selects a source without sending packets. A non-global source
+    // has no IPv6 Internet path and could cost three handshake timeouts.
     boost::system::error_code ec;
     udp::socket probe(io);
     probe.open(udp::v6(), ec);
@@ -36,10 +36,8 @@ bool has_ipv6_route(boost::asio::io_context& io, const udp::endpoint& peer) {
     android_protect_socket(static_cast<int>(probe.native_handle()));
     probe.connect(peer, ec);
     if (ec) return false;
-    auto source = probe.local_endpoint(ec).address();
-    if (ec || !source.is_v6()) return false;
-    const auto v6 = source.to_v6();
-    return !v6.is_unspecified() && !v6.is_loopback() && !v6.is_link_local() && !v6.is_v4_mapped();
+    const auto source = probe.local_endpoint(ec).address();
+    return !ec && source.is_v6() && usable_ipv6_source(source.to_v6());
 }
 } // namespace
 

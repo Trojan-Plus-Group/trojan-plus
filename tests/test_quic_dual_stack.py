@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Check QUIC family selection. Pass BINARY to also run integration.
 
-In a privileged container, add fd42:7470::1/128 to lo and configure /etc/hosts:
+In a privileged container, add documentation address 2001:db8:7470::1/128 to lo
+and configure /etc/hosts:
     127.0.0.1 quic-dual-stack.test quic-dual-loopback.test
     ::1 quic-dual-loopback.test
-    fd42:7470::1 quic-dual-stack.test
+    2001:db8:7470::1 quic-dual-stack.test
 Integration also needs ip6tables for the local send-error fixture.
 Set QV6_LOG_DIR to keep evidence outside the repository.
 """
@@ -24,7 +25,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/LinuxFullTest/config"
-ULA = "fd42:7470::1"
+GLOBAL_IPV6 = "2001:db8:7470::1"
 HOST = "quic-dual-stack.test"
 LOOPBACK_HOST = "quic-dual-loopback.test"
 PAYLOAD = b"QUIC dual-stack response\n" * 1024
@@ -58,6 +59,14 @@ bool parse(const char* json) {
 }
 
 int main() {
+    using boost::asio::ip::make_address_v6;
+    for (const char* source : {"2001:db8::1", "2a01::1", "3fff::1"}) {
+        assert(usable_ipv6_source(make_address_v6(source)));
+    }
+    for (const char* source : {"1fff::1", "4000::1", "fec0::1", "fd00::1", "fe80::1",
+                               "::1", "::", "::ffff:1.2.3.4", "ff02::1"}) {
+        assert(!usable_ipv6_source(make_address_v6(source)));
+    }
     const bool preferred = parse("{}");
     const bool disabled = parse(R"({"quic":{"prefer_ipv6":false}})");
     assert(preferred && !disabled);
@@ -88,6 +97,7 @@ int main() {
                     str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     print("PASS config default/false and QUIC family preference state")
+    print("PASS IPv6 source must be in 2000::/3")
 
 
 class Target(http.server.BaseHTTPRequestHandler):
@@ -131,7 +141,7 @@ def fetch(proxy_port, target_port):
 
 
 def integration(binary, work):
-    for host, ipv6 in ((HOST, ULA), (LOOPBACK_HOST, "::1")):
+    for host, ipv6 in ((HOST, GLOBAL_IPV6), (LOOPBACK_HOST, "::1")):
         addresses = {entry[4][0] for entry in socket.getaddrinfo(host, 0, type=socket.SOCK_DGRAM)}
         assert {ipv6, "127.0.0.1"} <= addresses
 
@@ -196,7 +206,7 @@ def integration(binary, work):
             for gso in (False, True):
                 port = free_port(socket.AF_INET6, "::")
                 with server(f"dual-{gso}", "::", port, target_port, gso) as srv:
-                    text = transfer(f"prefer-{gso}", HOST, port, target_port, srv, gso, f"[{ULA}]")
+                    text = transfer(f"prefer-{gso}", HOST, port, target_port, srv, gso, f"[{GLOBAL_IPV6}]")
                     assert "(prefer_ipv6)" in text
                     text = transfer(f"prefer4-{gso}", HOST, port, target_port, srv, gso,
                                     "[::ffff:127.0.0.1]", prefer_ipv6=False)
@@ -211,11 +221,11 @@ def integration(binary, work):
 
                 port = free_port(socket.AF_INET, "127.0.0.1")
                 with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as blackhole:
-                    blackhole.bind((ULA, port))
+                    blackhole.bind((GLOBAL_IPV6, port))
                     with server(f"v4-{gso}", "127.0.0.1", port, target_port, gso) as srv:
                         proxy, running = client(f"fallback-{gso}", HOST, port, gso)
                         with running as (proc, log):
-                            wait_log(proc, log, r"connecting to \[fd42:7470::1\]")
+                            wait_log(proc, log, r"connecting to \[2001:db8:7470::1\]")
                             started = time.monotonic()
                             wait_log(proc, log, r"handshake completed \(role=client, peer=127\.0\.0\.1:")
                             elapsed = time.monotonic() - started
@@ -229,7 +239,7 @@ def integration(binary, work):
 
                 # A local reject makes sendto/sendmsg fail without changing routing.
                 port = free_port(socket.AF_INET, "127.0.0.1")
-                rule = ["OUTPUT", "-d", ULA, "-p", "udp", "--dport", str(port), "-j", "REJECT"]
+                rule = ["OUTPUT", "-d", GLOBAL_IPV6, "-p", "udp", "--dport", str(port), "-j", "REJECT"]
                 subprocess.run(["ip6tables", "-I", *rule], check=True)
                 try:
                     with server(f"reject-v4-{gso}", "127.0.0.1", port, target_port, gso) as srv:
@@ -242,7 +252,7 @@ def integration(binary, work):
                             assert text.count("IPv6 failed 3 times, using IPv4") == 1, text
                             fetch(proxy, target_port)
                             wait_log(*srv, r"QuicProxySession: stream \d+ authenticated")
-                    _, running = client(f"reject-v6-only-{gso}", ULA, port, gso, retry_ms=1000)
+                    _, running = client(f"reject-v6-only-{gso}", GLOBAL_IPV6, port, gso, retry_ms=1000)
                     with running as (proc, log):
                         wait_log(proc, log, "IPv6 failed 3 times, using IPv4")
                         wait_log(proc, log, r"(\(server has no A\)[\s\S]*?){6}", timeout=8)
