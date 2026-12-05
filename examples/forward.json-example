@@ -4,6 +4,7 @@
     "local_port": 5901,
     "remote_addr": "example.com",
     "remote_port": 443,
+    "prefer_ipv6": false,
     "target_addr": "127.0.0.1",
     "target_port": 5901,
     "password": [

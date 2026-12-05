@@ -178,7 +178,7 @@ void drain_tasks() {
 } // namespace
 
 std::shared_ptr<OutboundTransport> create_outbound_transport(boost::asio::io_context&, boost::asio::ssl::context&,
-  const Config&, boost::asio::ip::tcp::endpoint, std::shared_ptr<QuicClientEndpoint>) {
+  const Config&, boost::asio::ip::tcp::endpoint, std::shared_ptr<QuicClientEndpoint>, std::shared_ptr<AddressPreference>) {
     auto t = std::make_shared<FakeTransport>(g_transports.empty() && g_fail_first_write); // only the first (padded) attempt fails
     g_transports.push_back(t);
     return t;

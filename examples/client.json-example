@@ -4,6 +4,7 @@
     "local_port": 1080,
     "remote_addr": "example.com",
     "remote_port": 443,
+    "prefer_ipv6": false,
     "password": [
         "password1"
     ],
@@ -46,7 +47,6 @@
     },
     "quic": {
         "enabled": false,
-        "prefer_ipv6": true,
         "alpn_token": "h3"
     }
 }

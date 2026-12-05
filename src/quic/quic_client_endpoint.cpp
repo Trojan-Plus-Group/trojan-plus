@@ -19,31 +19,14 @@
 
 #include "core/config.h"
 #include "core/log.h"
-#include "platform_exports.h"
-#include "quic_address_preference.h"
+#include "core/address_preference.h"
 #include "quic_tls_ctx.h"
 
-namespace {
 using boost::asio::ip::udp;
-
-bool has_ipv6_route(boost::asio::io_context& io, const udp::endpoint& peer) {
-    // UDP connect selects a source without sending packets. A non-global source
-    // has no IPv6 Internet path and could cost three handshake timeouts.
-    boost::system::error_code ec;
-    udp::socket probe(io);
-    probe.open(udp::v6(), ec);
-    if (ec) return false;
-    android_protect_socket(static_cast<int>(probe.native_handle()));
-    probe.connect(peer, ec);
-    if (ec) return false;
-    const auto source = probe.local_endpoint(ec).address();
-    return !ec && source.is_v6() && usable_ipv6_source(source.to_v6());
-}
-} // namespace
 
 QuicClientEndpoint::QuicClientEndpoint(
   boost::asio::io_context& io_ctx, const Config& config, std::shared_ptr<QuicTlsCtx> tls_ctx,
-  std::shared_ptr<QuicAddressPreference> address_preference)
+  std::shared_ptr<AddressPreference> address_preference)
     : QuicEndpoint(io_ctx, config, std::move(tls_ctx)), m_address_preference(std::move(address_preference)),
       m_retry_timer(io_ctx), m_handshake_timer(io_ctx), m_probe_timer(io_ctx) {}
 
@@ -98,26 +81,13 @@ void QuicClientEndpoint::connect_to_server() {
               mark_unreachable();
               return;
           }
-          tp::vector<udp::endpoint> ipv4, ipv6;
-          for (const auto& entry : results) {
-              const auto ep = entry.endpoint();
-              if (ep.address().is_v4()) ipv4.push_back(ep);
-              else if (!ep.address().to_v6().is_v4_mapped()) ipv6.push_back(ep);
-          }
-          if (ipv4.empty() && ipv6.empty()) {
+          const auto choice = m_address_preference->select(m_io_context, m_config.get_prefer_ipv6(), results);
+          if (!choice.first) {
               _log_with_date_time("QuicClientEndpoint: no native server address", Log::WARN);
               mark_unreachable();
               return;
           }
-          auto candidate = ipv6.begin();
-          const auto choice = m_address_preference->choose(m_config.get_quic().prefer_ipv6,
-            !ipv4.empty(), !ipv6.empty(), [&] {
-                candidate = std::find_if(ipv6.begin(), ipv6.end(), [this](const auto& ep) {
-                    return has_ipv6_route(m_io_context, ep);
-                });
-                return candidate != ipv6.end();
-            });
-          const auto peer = choice.ipv6 ? (candidate == ipv6.end() ? ipv6.front() : *candidate) : ipv4.front();
+          const auto peer = *choice.first;
           _log_with_date_time("QuicClientEndpoint: connecting to " + format_ip_endpoint(peer) +
                               " (" + choice.reason + ")", Log::INFO);
 
@@ -216,12 +186,9 @@ bool QuicClientEndpoint::retire_closed_connection() {
     const bool timeout = std::exchange(m_handshake_timeout_pending, false) || conn->handshake_timed_out();
     if (conn->is_handshake_done() || !conn->peer().address().is_v6() || (!send_failure && !timeout)) return false;
 
-    const auto failure = m_address_preference->ipv6_failed();
-    if (failure == QuicAddressPreference::Failure::fallback) {
-        _log_with_date_time("QuicClientEndpoint: IPv6 failed 3 times, using IPv4 when available", Log::INFO);
-    }
+    const auto failure = m_address_preference->record_ipv6_failure();
     // Bound fast retries even when an IPv6-only destination cannot switch families.
-    return send_failure && failure != QuicAddressPreference::Failure::already_sticky;
+    return send_failure && failure != AddressPreference::Failure::already_sticky;
 }
 
 void QuicClientEndpoint::on_send_error(const udp::endpoint& dest, const boost::system::error_code& ec) {

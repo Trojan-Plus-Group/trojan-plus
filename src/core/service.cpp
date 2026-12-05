@@ -41,7 +41,6 @@
 #include "tun/dnsserver.h"
 #include "tun/tundev.h"
 #ifdef ENABLE_QUIC
-#include "quic/quic_address_preference.h"
 #include "quic/quic_connection.h"
 #include "quic/quic_session.h"
 #endif
@@ -54,6 +53,7 @@ Service::Service(Config& config, bool test)
       ssl_context(context::sslv23),
       udp_socket(io_context),
       pipeline_select_idx(0),
+      m_address_preference(TP_MAKE_SHARED(AddressPreference)),
       config(config) {
 
     _guard;
@@ -371,9 +371,8 @@ void Service::prepare_quic_endpoint() {
         _log_with_date_time("[quic] server endpoint prepared (Phase 1 skeleton)", Log::WARN);
     } else {
         m_quic_tls_ctx = TP_MAKE_SHARED(QuicTlsCtx, config, QuicTlsCtx::Role::Client);
-        m_quic_address_preference = TP_MAKE_SHARED(QuicAddressPreference);
         m_quic_client = TP_MAKE_SHARED(QuicClientEndpoint, std::ref(io_context), config,
-                                       m_quic_tls_ctx, m_quic_address_preference);
+                                       m_quic_tls_ctx, m_address_preference);
         _log_with_date_time("[quic] client endpoint prepared (Phase 1 skeleton)", Log::WARN);
     }
 
@@ -675,7 +674,7 @@ void Service::reconnect_quic_client(){
         m_quic_client->stop();
     }
     m_quic_client = TP_MAKE_SHARED(QuicClientEndpoint, std::ref(io_context), config,
-                                   m_quic_tls_ctx, m_quic_address_preference);
+                                   m_quic_tls_ctx, m_address_preference);
     m_quic_client->start();
     _unguard;
 }

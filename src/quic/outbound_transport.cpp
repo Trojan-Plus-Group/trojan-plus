@@ -23,6 +23,7 @@
 
 #include "core/config.h"
 #include "core/log.h"
+#include "core/utils.h"
 #include "mem/memallocator.h"
 #include "platform_exports.h"
 #ifdef ENABLE_QUIC
@@ -42,12 +43,14 @@ class TlsOutboundTransport
     TlsOutboundTransport(boost::asio::io_context&       io_ctx,
                          boost::asio::ssl::context&     ssl_ctx,
                          const Config&                  config,
-                         boost::asio::ip::tcp::endpoint in_ep)
+                         boost::asio::ip::tcp::endpoint in_ep,
+                         std::shared_ptr<AddressPreference> address_preference)
         : m_socket(io_ctx, ssl_ctx),
           m_resolver(io_ctx),
           m_config(config),
           m_in_ep(std::move(in_ep)),
-          m_io_ctx(io_ctx) {}
+          m_io_ctx(io_ctx),
+          m_address_preference(std::move(address_preference)) {}
 
     void async_connect(const tp::string& host, uint16_t port,
                        std::function<void()> on_success,
@@ -56,56 +59,29 @@ class TlsOutboundTransport
         m_config.prepare_ssl_reuse(m_socket);
 
         auto self = shared_from_this();
-        m_resolver.async_resolve(
-            std::string(host.c_str()), std::to_string(port),
-            [this, self, host, port,
-             on_success = std::move(on_success),
-             on_error   = std::move(on_error)](
-                boost::system::error_code ec,
-                boost::asio::ip::tcp::resolver::results_type results) mutable {
-                if (ec) {
-                    _log_with_endpoint(m_in_ep,
-                        "TlsOutboundTransport: resolve " + host + " failed: " +
-                            tp::string(ec.message().c_str()),
-                        Log::WARN);
-                    on_error();
-                    return;
-                }
-                connect_endpoint(
-                    results.begin(), results.end(),
-                    [this, self, host, port,
-                     on_success = std::move(on_success),
-                     on_error   = std::move(on_error)](
-                        boost::system::error_code ec,
-                        boost::asio::ip::tcp::endpoint /*ep*/) mutable {
-                        if (ec) {
-                            _log_with_endpoint(m_in_ep,
-                                "TlsOutboundTransport: connect " + host + ':' +
-                                    tp::to_string(port) + " failed: " +
-                                    tp::string(ec.message().c_str()),
-                                Log::WARN);
-                            on_error();
-                            return;
-                        }
-                        m_socket.async_handshake(
-                            boost::asio::ssl::stream_base::client,
-                            [this, self,
-                             on_success = std::move(on_success),
-                             on_error   = std::move(on_error)](
-                                boost::system::error_code ec) mutable {
-                                if (ec) {
-                                    _log_with_endpoint(m_in_ep,
-                                        "TlsOutboundTransport: SSL handshake failed: " +
-                                            tp::string(ec.message().c_str()),
-                                        Log::WARN);
-                                    on_error();
-                                    return;
-                                }
-                                _log_with_endpoint(m_in_ep, "tunnel established");
-                                on_success();
-                            });
-                    });
-            });
+        async_connect_server(m_io_ctx, m_config, m_address_preference, m_resolver, m_socket.next_layer(),
+          host, tp::to_string(port), Log::ALL, [this] { return m_cancelled; },
+          [this, self, host, port, on_success = std::move(on_success), on_error = std::move(on_error)](
+            boost::system::error_code ec) mutable {
+              if (ec) {
+                  _log_with_endpoint(m_in_ep, "TlsOutboundTransport: connect " + format_host_port(host, port) +
+                    " failed: " + ec.message().c_str(), Log::WARN);
+                  on_error();
+                  return;
+              }
+              m_socket.async_handshake(boost::asio::ssl::stream_base::client, tp::bind_mem_alloc(
+                [this, self, on_success = std::move(on_success), on_error = std::move(on_error)](
+                  boost::system::error_code ec) {
+                    if (ec || m_cancelled) {
+                        if (ec) _log_with_endpoint(m_in_ep, "TlsOutboundTransport: SSL handshake failed: " +
+                          tp::string(ec.message().c_str()), Log::WARN);
+                        on_error();
+                        return;
+                    }
+                    _log_with_endpoint(m_in_ep, "tunnel established");
+                    on_success();
+                }));
+          });
     }
 
     void async_read_some(boost::asio::mutable_buffer buf, IoHandler handler) override {
@@ -121,6 +97,7 @@ class TlsOutboundTransport
     }
 
     void cancel() override {
+        m_cancelled = true;
         boost::system::error_code ec;
         m_resolver.cancel();
         if (m_socket.next_layer().is_open()) {
@@ -129,6 +106,7 @@ class TlsOutboundTransport
     }
 
     void close() override {
+        cancel();
         if (!m_socket.next_layer().is_open()) {
             return;
         }
@@ -146,8 +124,6 @@ class TlsOutboundTransport
             self->m_socket.next_layer().close(ec);
         };
 
-        boost::system::error_code ec;
-        m_socket.next_layer().cancel(ec);
         m_socket.async_shutdown(tp::bind_mem_alloc(shutdown_cb));
         timer->expires_after(
             std::chrono::seconds(m_config.get_ssl().ssl_shutdown_wait_time));
@@ -157,46 +133,13 @@ class TlsOutboundTransport
     bool is_via_quic() const override { return false; }
 
   private:
-    void connect_endpoint(
-        boost::asio::ip::tcp::resolver::results_type::iterator next,
-        boost::asio::ip::tcp::resolver::results_type::iterator end,
-        std::function<void(boost::system::error_code,
-                           boost::asio::ip::tcp::endpoint)> handler,
-        boost::system::error_code ec = boost::asio::error::not_found) {
-        auto& socket = m_socket.next_layer();
-        while (next != end) {
-            auto ep = (next++)->endpoint();
-            socket.close(ec);
-            socket.open(ep.protocol(), ec);
-            if (ec) {
-                continue;
-            }
-            // Asio's composed connect closes AFTER its connect condition; protect
-            // the newly opened descriptor here instead, before every attempt.
-            android_protect_socket(static_cast<int>(socket.native_handle()));
-            auto self = shared_from_this();
-            socket.async_connect(ep, tp::bind_mem_alloc(
-                [this, self, next, end, ep, handler = std::move(handler)](
-                    boost::system::error_code ec) mutable {
-                    if (!m_socket.next_layer().is_open()) {
-                        ec = boost::asio::error::operation_aborted;
-                    }
-                    if (!ec || ec == boost::asio::error::operation_aborted) {
-                        handler(ec, ep);
-                    } else {
-                        connect_endpoint(next, end, std::move(handler), ec);
-                    }
-                }));
-            return;
-        }
-        handler(ec, {});
-    }
-
     SSLSocket                       m_socket;
     boost::asio::ip::tcp::resolver  m_resolver;
     const Config&                   m_config;
     boost::asio::ip::tcp::endpoint  m_in_ep;
     boost::asio::io_context&        m_io_ctx;
+    std::shared_ptr<AddressPreference> m_address_preference;
+    bool m_cancelled{false};
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -402,7 +345,8 @@ std::shared_ptr<OutboundTransport> create_outbound_transport(
     boost::asio::ssl::context&     ssl_ctx,
     const Config&                  config,
     boost::asio::ip::tcp::endpoint in_ep,
-    std::shared_ptr<QuicClientEndpoint> quic_client) {
+    std::shared_ptr<QuicClientEndpoint> quic_client,
+    std::shared_ptr<AddressPreference> address_preference) {
 
 #ifdef ENABLE_QUIC
     if (quic_client != nullptr &&
@@ -412,5 +356,6 @@ std::shared_ptr<OutboundTransport> create_outbound_transport(
     }
 #endif
 
-    return TP_MAKE_SHARED(TlsOutboundTransport, io_ctx, ssl_ctx, config, std::move(in_ep));
+    return TP_MAKE_SHARED(TlsOutboundTransport, io_ctx, ssl_ctx, config, std::move(in_ep),
+                          std::move(address_preference));
 }

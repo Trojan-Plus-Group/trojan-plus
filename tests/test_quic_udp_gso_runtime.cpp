@@ -17,7 +17,7 @@
 #include "core/config.h"
 #include "core/utils.h"
 #include "mem/memallocator.h"
-#include "quic/quic_address_preference.h"
+#include "core/address_preference.h"
 #include "quic/quic_tls_ctx.h"
 #include "quic/quic_stream_handler.h"
 #include "quic/quic_clock.h"
@@ -148,7 +148,7 @@ static void close_tests(Config& cfg, std::shared_ptr<QuicTlsCtx> tls) {
         require(closed == 1, "close callback duplicated");
     }
     // Exercise the actual derived-client stop ordering, not a facsimile.
-    auto endpoint = std::make_shared<QuicClientEndpoint>(io, cfg, tls, std::make_shared<QuicAddressPreference>());
+    auto endpoint = std::make_shared<QuicClientEndpoint>(io, cfg, tls, std::make_shared<AddressPreference>());
     endpoint->open_socket(Udp::endpoint(boost::asio::ip::address_v4::loopback(), 0), false);
     endpoint->m_running = true;
     auto conn = std::make_shared<QuicConnection>(*endpoint, tls, endpoint->local_endpoint());
@@ -181,14 +181,14 @@ static void close_tests(Config& cfg, std::shared_ptr<QuicTlsCtx> tls) {
 // stalls TUNProxySession::reconnect_legacy() (m_out_reading stays true).
 static void cancel_pending_read_test(Config& cfg, std::shared_ptr<QuicTlsCtx> tls) {
     boost::asio::io_context io;
-    auto endpoint = std::make_shared<QuicClientEndpoint>(io, cfg, tls, std::make_shared<QuicAddressPreference>());
+    auto endpoint = std::make_shared<QuicClientEndpoint>(io, cfg, tls, std::make_shared<AddressPreference>());
     endpoint->open_socket(Udp::endpoint(boost::asio::ip::address_v4::loopback(), 0), false);
     endpoint->m_running = true;
     auto conn = std::make_shared<QuicConnection>(*endpoint, tls, endpoint->local_endpoint());
     require(conn->init_client(endpoint->local_endpoint(), endpoint->local_endpoint()), "cancel test init");
     endpoint->m_conn = conn;
     boost::asio::ssl::context ssl(boost::asio::ssl::context::sslv23);
-    auto transport = create_outbound_transport(io, ssl, cfg, {}, endpoint);
+    auto transport = create_outbound_transport(io, ssl, cfg, {}, endpoint, endpoint->m_address_preference);
     require(transport->is_via_quic(), "factory must return the QUIC transport");
 
     std::array<char, 16> buf{};

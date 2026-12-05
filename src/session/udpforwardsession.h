@@ -74,6 +74,7 @@ class UDPForwardSession : public SocketSession {
     void start() override;
     void start_udp(const std::string_view& data);
     void destroy(bool pipeline_call = false) override;
+    bool is_destroyed() const { return status == DESTROY; }
     bool process(const boost::asio::ip::udp::endpoint& endpoint, const std::string_view& data);
 };
 

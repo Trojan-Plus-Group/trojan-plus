@@ -192,7 +192,7 @@ void TUNProxySession::start() {
         } else {
             auto in_ep = is_udp_forward_session() ? tcp::endpoint(m_local_addr_udp.address(), m_local_addr_udp.port()) : m_local_addr;
             m_out = create_outbound_transport(get_service()->get_io_context(), get_service()->get_ssl_context(),
-                                             get_config(), in_ep, nullptr);
+                                             get_config(), in_ep, nullptr, get_service()->get_address_preference());
             m_out->async_connect(get_config().get_remote_addr(), static_cast<uint16_t>(get_config().get_remote_port()),
                                  cb, [this, self]() { destroy(); });
         }
@@ -207,7 +207,7 @@ void TUNProxySession::start() {
             get_service()->get_ssl_context(),
             get_config(),
             in_ep,
-            get_service()->get_quic_client());
+            get_service()->get_quic_client(), get_service()->get_address_preference());
 
         m_out->async_connect(
             get_config().get_remote_addr(),

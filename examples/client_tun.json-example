@@ -4,6 +4,7 @@
     "local_port": 1080,
     "remote_addr": "example.com",
     "remote_port": 443,
+    "prefer_ipv6": false,
     "password": [
         "password1"
     ],
@@ -42,8 +43,7 @@
         "pipeline_proxy_icmp": false
     },
     "quic": {
-        "enabled": false,
-        "prefer_ipv6": true
+        "enabled": false
     },
     "tun": {
         "tun_name": "tun0",
