@@ -17,7 +17,7 @@
 #include "quic_connection.h"
 #include "quic_endpoint.h"
 
-class QuicAddressPreference;
+class AddressPreference;
 class ReadBufWithGuard;
 
 // Client-side QUIC endpoint. Maintains one QuicConnection to the trojan
@@ -29,7 +29,7 @@ class QuicClientEndpoint : public QuicEndpoint {
 
     QuicClientEndpoint(boost::asio::io_context& io_ctx, const Config& config,
                        std::shared_ptr<QuicTlsCtx> tls_ctx,
-                       std::shared_ptr<QuicAddressPreference> address_preference);
+                       std::shared_ptr<AddressPreference> address_preference);
 
     void start() override;
     void stop() override;
@@ -79,7 +79,7 @@ class QuicClientEndpoint : public QuicEndpoint {
     bool gate_stale_connection();
     void finish_probe();
 
-    std::shared_ptr<QuicAddressPreference> m_address_preference;
+    std::shared_ptr<AddressPreference> m_address_preference;
     std::shared_ptr<QuicConnection> m_conn;
     bool m_known_unreachable{false};
     bool m_connecting{false};

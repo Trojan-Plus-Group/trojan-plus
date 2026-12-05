@@ -686,7 +686,7 @@ void ClientSession::request_remote() {
                 m_ssl_ctx,
                 get_config(),
                 get_in_endpoint(),
-                get_service()->get_quic_client());
+                get_service()->get_quic_client(), get_service()->get_address_preference());
         }
         m_out->async_connect(
             get_config().get_remote_addr(),
@@ -750,7 +750,7 @@ void ClientSession::request_remote() {
                 m_ssl_ctx,
                 get_config(),
                 get_in_endpoint(),
-                get_service()->get_quic_client());
+                get_service()->get_quic_client(), get_service()->get_address_preference());
         }
         m_out->async_connect(
             get_config().get_remote_addr(),

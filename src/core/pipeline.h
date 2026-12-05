@@ -77,6 +77,7 @@ class Pipeline : public std::enable_shared_from_this<Pipeline> {
     void session_destroyed(Session& session);
 
     inline bool is_connected() const { return connected; }
+    bool is_destroyed() const { return destroyed; }
     bool is_in_pipeline(Session& session);
 
     uint32_t get_pipeline_id() const { return pipeline_id; }

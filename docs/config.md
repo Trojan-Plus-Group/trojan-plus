@@ -98,20 +98,32 @@ Each side controls only what it sends, so set the same value on both peers when 
 }
 ```
 
-## QUIC address family and retry
+## Server address family and QUIC retry
 
-`quic.prefer_ipv6` defaults to `true`. On each connection attempt, the client
-resolves the server again. When both address families are available, it prefers
-IPv6 only if a UDP route lookup (no packet sent) selects a global unicast IPv6
-source (2000::/3). After three consecutive IPv6
-handshake timeouts or immediate send failures before handshake completion, the
-client prefers IPv4 until the client restarts. A successful IPv6 handshake
-clears failures before that threshold. Set `prefer_ipv6` to `false` to prefer
-IPv4 from the start. If the server has only IPv6, the client tries it anyway.
+Top-level `prefer_ipv6` defaults to `false`. It controls connections to
+`remote_addr` in `client`, `client_tun`, `forward`, and `nat` modes, over QUIC,
+direct TLS, and pipeline TLS. It does not change server-to-target address
+selection (`tcp.prefer_ipv4`) or TUN IPv6 (`tun.net_ipv6`).
 
-This setting affects only the client-to-server QUIC path, not TCP or TUN IPv6
-(`tun.net_ipv6`). Servers ignore it. A server bound to `local_addr` `::` accepts
-both IPv4 and IPv6 over TCP and QUIC unless `tcp.ipv6_only` is `true`.
+With both families available, the default starts with IPv4 instead of following
+resolver order as TLS previously did. An optimized IPv4 route can be faster than
+an unoptimized IPv6 route. Compare paths with `ping` and `ping6` before enabling
+`prefer_ipv6`; it can help when IPv4 is the broken path. With it enabled, the
+client starts with IPv6 only if an Android-protected UDP route probe (no packet
+sent) selects a global unicast IPv6 source (`2000::/3`). A single-family server
+uses that family regardless of preference or probe result.
+
+Three consecutive IPv6 failures across client transports make IPv4 the first
+choice for the rest of that client run. TCP connect errors and timeouts, and
+QUIC handshake timeouts and immediate pre-handshake send errors, count toward
+this limit. A successful IPv6 TCP connect or QUIC handshake resets the count
+before the limit is reached. TCP tries one address of the other family in the
+same connection attempt if its first connect fails or times out.
+`tcp.connect_time_out` is in seconds per TCP address; nonpositive disables the
+TCP connect deadline. QUIC changes family on reconnect instead.
+
+A server bound to `local_addr` `::` accepts both IPv4 and IPv6 over TCP and QUIC
+unless `tcp.ipv6_only` is `true`.
 
 `quic.retry_connect_timeout_ms` defaults to `1000` milliseconds when omitted.
 Set it explicitly to `0` to disable automatic client reconnection. For example:
@@ -120,7 +132,6 @@ Set it explicitly to `0` to disable automatic client reconnection. For example:
 "quic": {
     "enabled": true,
     "udp_gso": true,
-    "prefer_ipv6": true,
     "retry_connect_timeout_ms": 1000
 }
 ```
@@ -179,6 +190,7 @@ deadlines are checked within one second after resume. Other platforms use
 - `local_port`: a `SOCKS5` interface will be bound to this port
 - `remote_addr`: server address (hostname)
 - `remote_port`: server port
+- `prefer_ipv6`: prefer a usable IPv6 route to `remote_addr`; defaults to `false`. See [server address family and QUIC retry](#server-address-family-and-quic-retry).
 - `password`: password used for verification (only the first password in the array will be used)
 - `log_level`: how much log to dump. 0: ALL; 1: INFO; 2: WARN; 3: ERROR; 4: FATAL; 5: OFF.
 - `ssl`: `SSL` specific configurations
@@ -197,7 +209,7 @@ deadlines are checked within one second after resume. Other platforms use
     - `session_ticket`: whether to use session tickets for session resumption
     - `curves`: `ECC` curves to send and use; empty by default to preserve the selected fingerprint. Nonempty `cipher`, `cipher_tls13`, or `curves` overrides the selected defaults and logs one `WARN` per client config load that the fingerprint differs, even when several lists are set.
 - `tcp`: `TCP` specific configurations
-    - `prefer_ipv4`: whether to connect to the IPv4 address when a domain has both IPv6 and IPv4 addresses. The default is `false`, which keeps the resolver's first result.
+    - `prefer_ipv4`: whether to prefer IPv4 when connecting directly to targets that have both address families. The default is `false`, which keeps the resolver's first result. Connections to the Trojan server use `prefer_ipv6` instead.
     - `ipv6_only`: when `local_addr` is IPv6, set `IPV6_V6ONLY` on the TCP listening socket in client, forward, server, and nat modes, and on the UDP listening socket in forward and nat modes and the QUIC server. `false` (default) is dual-stack, so an IPv4 client can connect to a listener bound to `::`. `true` accepts IPv6 only. The option is set explicitly and does not follow the kernel `net.ipv6.bindv6only` sysctl.
     - `no_delay`: whether to disable Nagle's algorithm
     - `keep_alive`: whether to enable TCP Keep Alive

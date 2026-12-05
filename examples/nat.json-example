@@ -4,6 +4,7 @@
     "local_port": 12345,
     "remote_addr": "example.com",
     "remote_port": 443,
+    "prefer_ipv6": false,
     "password": [
         "password1"
     ],

@@ -39,6 +39,127 @@
 
 using namespace boost::asio::ip;
 
+bool has_ipv6_route(boost::asio::io_context& io, const udp::endpoint& peer) {
+    // UDP connect selects a source without sending packets.
+    boost::system::error_code ec;
+    udp::socket probe(io);
+    probe.open(udp::v6(), ec);
+    if (ec) return false;
+    android_protect_socket(static_cast<int>(probe.native_handle()));
+    probe.connect(peer, ec);
+    if (ec) return false;
+    const auto source = probe.local_endpoint(ec).address();
+    return !ec && source.is_v6() && usable_ipv6_source(source.to_v6());
+}
+
+AddressPreference::Failure AddressPreference::record_ipv6_failure() {
+    const auto failure = ipv6_failed();
+    if (failure == Failure::fallback) {
+        _log_with_date_time("Server address preference: IPv6 failed 3 times, using IPv4 when available", Log::INFO);
+    }
+    return failure;
+}
+
+namespace {
+struct ServerConnect : std::enable_shared_from_this<ServerConnect> {
+    ServerConnect(boost::asio::io_context& io, const Config::TCPConfig& config,
+      std::shared_ptr<AddressPreference> preference, tcp::socket& socket, Log::Level log_level,
+      std::function<bool()> cancelled, std::function<void(boost::system::error_code)> handler)
+        : timer(io), config(config), preference(std::move(preference)), socket(socket), log_level(log_level),
+          cancelled(std::move(cancelled)), handler(std::move(handler)) {}
+
+    void attempt(tcp::endpoint peer, const char* reason) {
+        _log_with_date_time("TCP server: connecting to " + format_ip_endpoint(peer) + " (" + reason + ")", log_level);
+        boost::system::error_code ec;
+        socket.close(ec);
+        socket.open(peer.protocol(), ec);
+        if (ec) {
+            complete(peer, ec);
+            return;
+        }
+        android_protect_socket(static_cast<int>(socket.native_handle()));
+        if (config.no_delay) socket.set_option(tcp::no_delay(true), ec);
+        if (config.keep_alive) socket.set_option(boost::asio::socket_base::keep_alive(true), ec);
+#ifdef TCP_FASTOPEN_CONNECT
+        if (config.fast_open) {
+            using FastOpen = boost::asio::detail::socket_option::boolean<IPPROTO_TCP, TCP_FASTOPEN_CONNECT>;
+            socket.set_option(FastOpen(true), ec);
+        }
+#endif
+        auto self = shared_from_this();
+        if (config.connect_time_out > 0) {
+            // Don't wait for the OS TCP timeout on a blackholed server address.
+            timer.expires_after(std::chrono::seconds(config.connect_time_out));
+            timer.async_wait(tp::bind_mem_alloc([self, attempt = generation](boost::system::error_code ec) {
+                if (ec || attempt != self->generation || self->cancelled()) return;
+                self->timed_out = true;
+                self->socket.close(ec);
+            }));
+        }
+        socket.async_connect(peer, tp::bind_mem_alloc([self, peer](boost::system::error_code ec) {
+            ++self->generation;
+            self->timer.cancel();
+            self->complete(peer, self->timed_out ? boost::asio::error::timed_out : ec);
+        }));
+    }
+
+    void complete(const tcp::endpoint& peer, boost::system::error_code ec) {
+        if (cancelled() || ec == boost::asio::error::operation_aborted) {
+            handler(boost::asio::error::operation_aborted);
+            return;
+        }
+        if (peer.address().is_v6()) {
+            if (ec) preference->record_ipv6_failure();
+            else preference->ipv6_succeeded();
+        }
+        if (ec && alternate) {
+            const auto next = *alternate;
+            alternate.reset();
+            timed_out = false;
+            attempt(next, "other family after TCP connect failure");
+            return;
+        }
+        handler(ec);
+    }
+
+    boost::asio::steady_timer timer;
+    const Config::TCPConfig config;
+    std::shared_ptr<AddressPreference> preference;
+    tcp::socket& socket;
+    Log::Level log_level;
+    std::function<bool()> cancelled;
+    std::function<void(boost::system::error_code)> handler;
+    std::optional<tcp::endpoint> alternate;
+    unsigned generation{0};
+    bool timed_out{false};
+};
+} // namespace
+
+void async_connect_server(boost::asio::io_context& io, const Config& config,
+  std::shared_ptr<AddressPreference> preference, tcp::resolver& resolver, tcp::socket& socket,
+  const tp::string& host, const tp::string& port, Log::Level log_level,
+  std::function<bool()> cancelled, std::function<void(boost::system::error_code)> handler) {
+    resolver.async_resolve(host, port, tp::bind_mem_alloc([
+      &io, &socket, tcp_config = config.get_tcp(), prefer_ipv6 = config.get_prefer_ipv6(), log_level,
+      preference = std::move(preference), cancelled = std::move(cancelled), handler = std::move(handler)
+    ](boost::system::error_code ec, const tcp::resolver::results_type& results) mutable {
+        if (cancelled()) ec = boost::asio::error::operation_aborted;
+        if (ec) {
+            handler(ec);
+            return;
+        }
+        const auto choice = preference->select(io, prefer_ipv6, results);
+        if (!choice.first) {
+            handler(boost::asio::error::host_not_found);
+            return;
+        }
+        auto state = TP_MAKE_SHARED(ServerConnect, io, tcp_config, std::move(preference), socket, log_level,
+                                    std::move(cancelled), std::move(handler));
+        state->alternate = choice.alternate;
+        state->attempt(*choice.first, choice.reason);
+    }));
+}
+
 size_t streambuf_append(tp::streambuf& target, const tp::streambuf& append_buf) {
     auto copied = boost::asio::buffer_copy(target.prepare(append_buf.size()), append_buf.data());
     target.commit(copied);

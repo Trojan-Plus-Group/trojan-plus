@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check QUIC family selection. Pass BINARY to also run integration.
+"""Check server family selection. Pass BINARY to also run QUIC, TLS and pipeline integration.
 
 In a privileged container, add documentation address 2001:db8:7470::1/128 to lo
 and configure /etc/hosts:
@@ -35,27 +35,28 @@ def unit(work):
     # Pin ownership and both creation sites: replacing an endpoint must not start a new run.
     service = (ROOT / "src/core/service.h").read_text()
     creation = (ROOT / "src/core/service.cpp").read_text()
-    assert "std::shared_ptr<QuicAddressPreference> m_quic_address_preference;" in service, (
+    assert "std::shared_ptr<AddressPreference> m_address_preference;" in service, (
         "IPv6 fallback state must belong to one Service run"
     )
-    assert creation.count("m_quic_tls_ctx, m_quic_address_preference)") == 2
-    # Compile the production parser assignment and policy with both config values.
+    assert creation.count("m_quic_tls_ctx, m_address_preference)") == 2
+    # Compile the production parser assignment; integration loads whole config files.
     source = (ROOT / "src/core/config.cpp").read_text()
-    assignment = next(line for line in source.splitlines() if 'quic.prefer_ipv6 ' in line)
+    assert '"quic.prefer_ipv6"' not in source
+    assignment = next(line for line in source.splitlines() if 'tree.get("prefer_ipv6",' in line)
     cpp = work / "preference.cpp"
     cpp.write_text(r'''
 #include <boost/property_tree/json_parser.hpp>
 #include <cassert>
 #include <sstream>
-#include "quic/quic_address_preference.h"
+#include "core/address_preference.h"
 
 bool parse(const char* json) {
     boost::property_tree::ptree tree;
     std::istringstream input(json);
     boost::property_tree::read_json(input, tree);
-    struct { bool prefer_ipv6; } quic{};
+    bool prefer_ipv6;
     PARSE
-    return quic.prefer_ipv6;
+    return prefer_ipv6;
 }
 
 int main() {
@@ -67,10 +68,12 @@ int main() {
                                "::1", "::", "::ffff:1.2.3.4", "ff02::1"}) {
         assert(!usable_ipv6_source(make_address_v6(source)));
     }
-    const bool preferred = parse("{}");
-    const bool disabled = parse(R"({"quic":{"prefer_ipv6":false}})");
+    const bool preferred = parse(R"({"prefer_ipv6":true})");
+    const bool disabled = parse("{}");
     assert(preferred && !disabled);
-    QuicAddressPreference policy;
+    assert(!parse(R"({"prefer_ipv6":false})"));
+    assert(!parse(R"({"quic":{"prefer_ipv6":true}})"));
+    AddressPreference policy;
     const auto available = [] { return true; };
     const auto unavailable = [] { return false; };
     const auto unused = [] { assert(false); return false; };
@@ -79,13 +82,13 @@ int main() {
     assert(!policy.choose(disabled, true, true, unused).ipv6);
     assert(!policy.choose(preferred, true, false, unused).ipv6);
     assert(policy.choose(disabled, false, true, unavailable).ipv6);
-    using Failure = QuicAddressPreference::Failure;
+    using Failure = AddressPreference::Failure;
     assert(policy.ipv6_failed() == Failure::counted && policy.ipv6_failed() == Failure::counted);
     policy.ipv6_succeeded();
     assert(policy.ipv6_failed() == Failure::counted && policy.ipv6_failed() == Failure::counted);
     assert(policy.choose(preferred, true, true, available).ipv6);
     assert(policy.ipv6_failed() == Failure::fallback && policy.ipv6_failed() == Failure::already_sticky);
-    QuicAddressPreference next_run;
+    AddressPreference next_run;
     assert(next_run.choose(preferred, true, true, available).ipv6);
     policy.ipv6_succeeded();
     assert(!policy.choose(preferred, true, true, unused).ipv6);
@@ -96,7 +99,7 @@ int main() {
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-I", str(ROOT / "src"),
                     str(cpp), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
-    print("PASS config default/false and QUIC family preference state")
+    print("PASS config default/true, ignored legacy key and shared family preference state")
     print("PASS IPv6 source must be in 2000::/3")
 
 
@@ -162,47 +165,99 @@ def integration(binary, work):
                 proc.wait()
 
     @contextlib.contextmanager
-    def server(name, address, port, target_port, gso, ipv6_only=False):
+    def server(name, address, port, target_port, gso, ipv6_only=False, quic=True, pipeline=False):
         cfg = json.loads((FIXTURE / "quic_server_config.json").read_text())
         cfg.update(local_addr=address, local_port=port, remote_port=target_port)
         cfg["ssl"].update(cert=str(FIXTURE / "server.crt"), key=str(FIXTURE / "server.key"))
         cfg["tcp"].update(reuse_port=False, ipv6_only=ipv6_only)
-        cfg["quic"].update(udp_gso=gso)
+        cfg["quic"].update(enabled=quic, udp_gso=gso)
+        cfg["experimental"].update(pipeline_num=int(pipeline))
         with start(name, cfg) as (proc, log):
-            wait_log(proc, log, "QuicServerEndpoint: listening on UDP")
+            wait_log(proc, log, "QuicServerEndpoint: listening on UDP" if quic else "trojan plus service .* started")
             yield proc, log
 
-    def client(name, remote, port, gso, quic=True, retry_ms=100, **options):
+    def client(name, remote, port, gso, quic=True, retry_ms=100, prefer_ipv6=True, pipeline=False, legacy=False):
         cfg = json.loads((FIXTURE / "quic_client_config.json").read_text())
         cfg.update(local_port=free_port(socket.AF_INET, "127.0.0.1"), remote_addr=remote, remote_port=port)
         cfg["ssl"]["cert"] = str(FIXTURE / "server.crt")
         cfg["tcp"].update(connect_time_out=1)
-        cfg["quic"].update(enabled=quic, debug_disable_tcp=quic, udp_gso=gso,
-                           retry_connect_timeout_ms=retry_ms, **options)
+        cfg["quic"].update(enabled=quic, debug_disable_tcp=quic, udp_gso=gso, retry_connect_timeout_ms=retry_ms)
+        if prefer_ipv6 is not None:
+            cfg["prefer_ipv6"] = prefer_ipv6
+        if legacy:
+            cfg["quic"]["prefer_ipv6"] = True  # Deliberate unknown-key fixture.
+        cfg["experimental"].update(pipeline_num=int(pipeline), pipeline_timeout=1 if pipeline else 600)
         return cfg["local_port"], start(name, cfg)
 
-    def transfer(name, remote, port, target_port, srv, gso, peer=None, **options):
-        proxy, running = client(name, remote, port, gso, quic=peer is not None, **options)
+    def transfer(name, remote, port, target_port, srv, gso, peer=None, quic=True, **options):
+        quic = quic and peer is not None
+        proxy, running = client(name, remote, port, gso, quic=quic, **options)
+        previous = srv[1].stat().st_size
         with running as (proc, log):
-            previous = srv[1].stat().st_size
-            if peer is not None:
+            if quic:
                 wait_log(proc, log, "handshake completed \\(role=client")
             else:
                 wait_log(proc, log, "trojan plus service .* started")
             fetch(proxy, target_port)
             text = srv[1].read_bytes()[previous:].decode(errors="replace")
-            if peer is not None:
+            if quic:
                 assert f"handshake completed (role=server, peer={peer}:" in text, text
                 assert re.search(r"QuicProxySession: stream \d+ authenticated", text), text
             else:
-                assert re.search(r"session_id: \d+ authenticated", text), text
+                event = (r"PipelineSession handshake done!" if options.get("pipeline")
+                         else r"session_id: \d+ authenticated")
+                prefix = rf"\[tcp\] {re.escape(peer)}:\d+ [^\n]*?" if peer else ""
+                assert re.search(prefix + event, text), text
             return log.read_text(errors="replace")
+
+    def tcp_cases(target_port):
+        for pipeline in (False, True):
+            kind = "pipeline" if pipeline else "tls"
+            port = free_port(socket.AF_INET6, "::")
+            with server(kind, "::", port, target_port, False, quic=False, pipeline=pipeline) as srv:
+                def tcp_transfer(name, remote, peer, **options):
+                    return transfer(f"{kind}-{name}", remote, port, target_port, srv, False, peer,
+                                    quic=False, pipeline=pipeline, **options)
+
+                # Timeout first so the base binary hits the TCP deadline regression directly.
+                rule = ["OUTPUT", "-d", GLOBAL_IPV6, "-p", "tcp", "--dport", str(port), "-j", "DROP"]
+                subprocess.run(["ip6tables", "-I", *rule], check=True)
+                try:
+                    proxy, running = client(f"{kind}-blackhole", HOST, port, False, quic=False, pipeline=pipeline)
+                    with running as (proc, log):
+                        wait_log(proc, log, "trojan plus service .* started")
+                        for attempt in range(4):
+                            if pipeline and attempt:
+                                # Wait for idle retirement so the next session creates a fresh pipeline.
+                                wait_log(proc, log, rf"(got timeout to be destroyed[\s\S]*?){{{attempt}}}")
+                            started = time.monotonic()
+                            fetch(proxy, target_port)
+                            elapsed = time.monotonic() - started
+                            print(f"{kind} blackhole attempt {attempt + 1}: {elapsed:.3f} s")
+                            assert (0.8 < elapsed < 3 if attempt < 3 else elapsed < 0.8), elapsed
+                        text = log.read_text(errors="replace")
+                        assert text.count(f"TCP server: connecting to [{GLOBAL_IPV6}]:") == 3, text
+                        assert text.count("other family after TCP connect failure") == 3, text
+                        assert text.count("IPv6 failed 3 times, using IPv4") == 1, text
+                        assert "(sticky IPv4 fallback)" in text, text
+                finally:
+                    subprocess.run(["ip6tables", "-D", *rule], check=True)
+                print(f"PASS {kind} IPv6 blackhole falls back within one connect timeout; sticky after three")
+
+                tcp_transfer("prefer6", HOST, f"[{GLOBAL_IPV6}]")
+                tcp_transfer("prefer4", HOST, "[::ffff:127.0.0.1]", prefer_ipv6=False)
+                tcp_transfer("default", HOST, "[::ffff:127.0.0.1]", prefer_ipv6=None, legacy=True)
+                for prefer in (False, True):
+                    tcp_transfer(f"only4-{prefer}", "127.0.0.1", "[::ffff:127.0.0.1]", prefer_ipv6=prefer)
+                    tcp_transfer(f"only6-{prefer}", "::1", "[::1]", prefer_ipv6=prefer)
+                print(f"PASS {kind} dual-family and single-family transfers")
 
     with http.server.HTTPServer(("127.0.0.1", 0), Target) as target:
         worker = threading.Thread(target=target.serve_forever)
         worker.start()
         try:
             target_port = target.server_port
+            tcp_cases(target_port)
             for gso in (False, True):
                 port = free_port(socket.AF_INET6, "::")
                 with server(f"dual-{gso}", "::", port, target_port, gso) as srv:
@@ -211,10 +266,16 @@ def integration(binary, work):
                     text = transfer(f"prefer4-{gso}", HOST, port, target_port, srv, gso,
                                     "[::ffff:127.0.0.1]", prefer_ipv6=False)
                     assert "(prefer_ipv6=false)" in text
+                    transfer(f"default-{gso}", HOST, port, target_port, srv, gso,
+                             "[::ffff:127.0.0.1]", prefer_ipv6=None, legacy=True)
                     text = transfer(f"loopback-{gso}", LOOPBACK_HOST, port, target_port, srv, gso,
                                     "[::ffff:127.0.0.1]")
                     assert "(no local IPv6 route)" in text
-                    transfer(f"literal6-{gso}", "::1", port, target_port, srv, gso, "[::1]", prefer_ipv6=False)
+                    for prefer in (False, True):
+                        transfer(f"literal6-{gso}-{prefer}", "::1", port, target_port, srv, gso,
+                                 "[::1]", prefer_ipv6=prefer)
+                        transfer(f"literal4-{gso}-{prefer}", "127.0.0.1", port, target_port, srv, gso,
+                                 "[::ffff:127.0.0.1]", prefer_ipv6=prefer)
                     transfer(f"tcp4-{gso}", "127.0.0.1", port, target_port, srv, gso)
                     transfer(f"tcp6-{gso}", "::1", port, target_port, srv, gso)
                 print(f"PASS one :: server transfers over TCP and QUIC on both families (GSO={gso})")
@@ -288,7 +349,8 @@ def main():
     # ponytail: keep privileged IPv6 and hosts setup in the container command.
     work = Path(tempfile.mkdtemp(prefix="quic-dual-stack-", dir=os.environ.get("QV6_LOG_DIR")))
     print(f"Artifacts: {work}")
-    unit(work)
+    if "--integration-only" not in sys.argv:
+        unit(work)
     if len(sys.argv) > 1:
         integration(str(Path(sys.argv[1]).resolve()), work)
 

@@ -22,6 +22,7 @@
 
 #include "mem/memallocator.h"
 
+class AddressPreference;
 class Config;
 class QuicClientEndpoint;
 class ReadBufWithGuard;
@@ -66,6 +67,7 @@ std::shared_ptr<OutboundTransport> create_outbound_transport(
     boost::asio::ssl::context&     ssl_ctx,
     const Config&                  config,
     boost::asio::ip::tcp::endpoint in_ep,
-    std::shared_ptr<QuicClientEndpoint> quic_client);
+    std::shared_ptr<QuicClientEndpoint> quic_client,
+    std::shared_ptr<AddressPreference> address_preference);
 
 #endif // _OUTBOUND_TRANSPORT_H_

@@ -132,6 +132,7 @@ void Config::populate(const ptree& tree) {
     local_port  = tree.get("local_port", uint16_t());
     remote_addr = tree.get("remote_addr", std::string()).c_str();
     remote_port = tree.get("remote_port", uint16_t());
+    prefer_ipv6 = tree.get("prefer_ipv6", false);
     target_addr = tree.get("target_addr", std::string()).c_str();
     target_port = tree.get("target_port", uint16_t());
     tp::map<tp::string, tp::string>().swap(password);
@@ -260,7 +261,6 @@ void Config::populate(const ptree& tree) {
     }
 
     quic.enabled                = tree.get("quic.enabled", false);
-    quic.prefer_ipv6            = tree.get("quic.prefer_ipv6", true);
     quic.retry_connect_timeout_ms = tree.get("quic.retry_connect_timeout_ms", 1000U);
     quic.alpn_token             = tree.get("quic.alpn_token", std::string("h3")).c_str();
     quic.max_idle_timeout_ms    = tree.get("quic.max_idle_timeout_ms", 60000U);

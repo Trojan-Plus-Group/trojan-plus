@@ -103,7 +103,6 @@ class Config {
 
     using QUICConfig = struct {
         bool       enabled;                    // master switch; default false
-        bool       prefer_ipv6;                // client: prefer a usable IPv6 route
         uint32_t   retry_connect_timeout_ms;  // client: retry delay (ms), default 1000, 0 = no retry
         tp::string alpn_token;                // ALPN advertised; default "h3" for HTTP/3 disguise
         uint32_t   max_idle_timeout_ms;       // QUIC idle timeout
@@ -169,6 +168,7 @@ class Config {
     uint16_t local_port;
     tp::string remote_addr;
     uint16_t remote_port;
+    bool prefer_ipv6{false};
     tp::string target_addr;
     uint16_t target_port;
     tp::map<tp::string, tp::string> password;
@@ -208,6 +208,7 @@ class Config {
     _define_getter_const(uint16_t, local_port);
     _define_getter_const(const tp::string&, remote_addr);
     _define_getter_const(uint16_t, remote_port);
+    _define_getter_const(bool, prefer_ipv6);
     _define_getter_const(const tp::string&, target_addr);
     _define_getter_const(uint16_t, target_port);
     [[nodiscard]] const tp::map<tp::string, tp::string>& get_password() const { return password; }

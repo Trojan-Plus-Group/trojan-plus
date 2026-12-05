@@ -32,6 +32,7 @@
 #include <list>
 #include <string>
 
+#include "core/address_preference.h"
 #include "core/icmpd.h"
 #include "core/pipeline.h"
 #include "session/session.h"
@@ -77,9 +78,10 @@ class Service {
 
     SendingDataAllocator m_sending_data_allocator;
 
+    // Shared by client transports on this Service's io_context thread.
+    std::shared_ptr<AddressPreference> m_address_preference;
+
 #ifdef ENABLE_QUIC
-    // Shared by replacement endpoints on this Service's io_context thread.
-    std::shared_ptr<QuicAddressPreference> m_quic_address_preference;
     std::shared_ptr<QuicTlsCtx> m_quic_tls_ctx;
     std::shared_ptr<QuicServerEndpoint> m_quic_server;
     std::shared_ptr<QuicClientEndpoint> m_quic_client;
@@ -101,6 +103,7 @@ class Service {
 
     boost::asio::io_context& get_io_context() { return io_context; }
     boost::asio::ssl::context& get_ssl_context() { return ssl_context; }
+    const std::shared_ptr<AddressPreference>& get_address_preference() const { return m_address_preference; }
 
     void reload_cert();
 

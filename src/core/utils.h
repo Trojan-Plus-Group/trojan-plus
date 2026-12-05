@@ -563,15 +563,33 @@ void connect_out_socket(ThisT this_ptr, tp::string addr, tp::string port, boost:
     _unguard;
 }
 
+class AddressPreference;
+class Config;
+void async_connect_server(boost::asio::io_context& io, const Config& config,
+  std::shared_ptr<AddressPreference> preference, boost::asio::ip::tcp::resolver& resolver,
+  boost::asio::ip::tcp::socket& socket, const tp::string& host, const tp::string& port, Log::Level log_level,
+  std::function<bool()> cancelled, std::function<void(boost::system::error_code)> handler);
+
 template <typename ThisT, typename EndPoint>
 void connect_remote_server_ssl(ThisT this_ptr, tp::string addr, tp::string port,
   boost::asio::ip::tcp::resolver& resolver, SSLSocket& out_socket, EndPoint in_endpoint,
   std::function<void()>&& connected_handler) {
     _guard;
-    connect_out_socket(this_ptr, addr, port, resolver, out_socket.next_layer(), in_endpoint, [=, &out_socket]() {
+    auto* service = this_ptr->get_service();
+    async_connect_server(service->get_io_context(), this_ptr->get_config(), service->get_address_preference(),
+      resolver, out_socket.next_layer(), addr, port, in_endpoint.port() ? Log::ALL : Log::INFO,
+      [this_ptr] { return this_ptr->is_destroyed(); }, [=, &out_socket](boost::system::error_code error) {
+        if (this_ptr->is_destroyed()) return;
+        if (error) {
+            _log_with_endpoint(in_endpoint, "cannot establish connection to remote server " + format_host_port(addr, port) +
+              " reason: " + error.message().c_str(), Log::ERROR);
+            this_ptr->destroy();
+            return;
+        }
         out_socket.async_handshake(
           boost::asio::ssl::stream_base::client, tp::bind_mem_alloc([=, &out_socket](const boost::system::error_code error) {
               _guard;
+              if (this_ptr->is_destroyed()) return;
               if (error) {
                   auto* ssl = out_socket.native_handle();
                   int ssl_err = SSL_get_error(ssl, -1);
