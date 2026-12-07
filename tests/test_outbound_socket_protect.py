@@ -9,7 +9,8 @@ transport = (ROOT / "src/quic/outbound_transport.cpp").read_text()
 connect = transport[transport.index("    void async_connect("):transport.index("    void async_read_some(")]
 cancel = transport[transport.index("    void cancel("):transport.index("    void close(")]
 utils = (ROOT / "src/core/utils.cpp").read_text()
-connector = utils[utils.index("namespace {\nstruct ServerConnect"):utils.index("\nsize_t streambuf_append(")]
+connector = utils[utils.index("AddressPreference::Failure AddressPreference::record_ipv6_failure()"):utils.index(
+    "\nsize_t streambuf_append(")]
 program = r'''
 #include <boost/asio.hpp>
 #include <boost/asio/ssl/stream_base.hpp>
@@ -32,7 +33,6 @@ void _log_with_endpoint(tcp::endpoint, const std::string&, Log::Level = Log::ALL
 void _log_with_date_time(const std::string&, Log::Level) {}
 std::string format_ip_endpoint(tcp::endpoint) { return {}; }
 std::string format_host_port(const std::string&, uint16_t) { return {}; }
-AddressPreference::Failure AddressPreference::record_ipv6_failure() { return ipv6_failed(); }
 bool has_ipv6_route(boost::asio::io_context&, const udp::endpoint&) { return true; }
 int protections = 0;
 void android_protect_socket(int fd) {

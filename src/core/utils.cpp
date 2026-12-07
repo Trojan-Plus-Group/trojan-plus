@@ -60,6 +60,14 @@ AddressPreference::Failure AddressPreference::record_ipv6_failure() {
     return failure;
 }
 
+void AddressPreference::log_expiry(const char* reason) {
+    _log_with_date_time(tp::string("Server address preference: ") + reason, Log::INFO);
+}
+
+void AddressPreference::record_ipv4_failure() {
+    if (const auto* reason = ipv4_failed()) log_expiry(reason);
+}
+
 namespace {
 struct ServerConnect : std::enable_shared_from_this<ServerConnect> {
     ServerConnect(boost::asio::io_context& io, const Config::TCPConfig& config,
@@ -111,6 +119,9 @@ struct ServerConnect : std::enable_shared_from_this<ServerConnect> {
         if (peer.address().is_v6()) {
             if (ec) preference->record_ipv6_failure();
             else preference->ipv6_succeeded();
+        } else if (track_ipv4) {
+            if (ec) preference->record_ipv4_failure();
+            else preference->ipv4_succeeded();
         }
         if (ec && alternate) {
             const auto next = *alternate;
@@ -132,6 +143,7 @@ struct ServerConnect : std::enable_shared_from_this<ServerConnect> {
     std::optional<tcp::endpoint> alternate;
     unsigned generation{0};
     bool timed_out{false};
+    bool track_ipv4{false};
 };
 } // namespace
 
@@ -156,6 +168,7 @@ void async_connect_server(boost::asio::io_context& io, const Config& config,
         auto state = TP_MAKE_SHARED(ServerConnect, io, tcp_config, std::move(preference), socket, log_level,
                                     std::move(cancelled), std::move(handler));
         state->alternate = choice.alternate;
+        state->track_ipv4 = prefer_ipv6 && choice.alternate.has_value();
         state->attempt(*choice.first, choice.reason);
     }));
 }

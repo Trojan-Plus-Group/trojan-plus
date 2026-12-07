@@ -105,6 +105,7 @@ class QuicClientEndpoint : public QuicEndpoint {
     tp::deque<PendingStreamOpen> m_pending_stream_opens;
     PendingStreamOpenId m_next_pending_stream_open_id{1};
 
+    bool m_track_ipv4{false};
     bool m_send_failure_pending{false};
     bool m_handshake_timeout_pending{false};
 };

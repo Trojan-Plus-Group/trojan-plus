@@ -101,6 +101,7 @@ void QuicClientEndpoint::connect_to_server() {
               async_recv();
           }
 
+          m_track_ipv4 = m_config.get_prefer_ipv6() && choice.alternate.has_value();
           m_send_failure_pending = false;
           m_handshake_timeout_pending = false;
           m_conn = TP_MAKE_SHARED(QuicConnection, *this, m_tls_ctx, peer);
@@ -126,6 +127,7 @@ void QuicClientEndpoint::connect_to_server() {
                    return;
                }
                if (conn->peer().address().is_v6()) m_address_preference->ipv6_succeeded();
+               else if (m_track_ipv4) m_address_preference->ipv4_succeeded();
                m_handshake_timer.cancel();
                m_known_unreachable = false;
                drain_pending_stream_opens();
@@ -184,7 +186,11 @@ bool QuicClientEndpoint::retire_closed_connection() {
     auto conn = std::move(m_conn);
     const bool send_failure = std::exchange(m_send_failure_pending, false);
     const bool timeout = std::exchange(m_handshake_timeout_pending, false) || conn->handshake_timed_out();
-    if (conn->is_handshake_done() || !conn->peer().address().is_v6() || (!send_failure && !timeout)) return false;
+    if (conn->is_handshake_done() || (!send_failure && !timeout)) return false;
+    if (conn->peer().address().is_v4()) {
+        if (m_track_ipv4) m_address_preference->record_ipv4_failure();
+        return false;
+    }
 
     const auto failure = m_address_preference->record_ipv6_failure();
     // Bound fast retries even when an IPv6-only destination cannot switch families.
@@ -193,10 +199,13 @@ bool QuicClientEndpoint::retire_closed_connection() {
 
 void QuicClientEndpoint::on_send_error(const udp::endpoint& dest, const boost::system::error_code& ec) {
     auto conn = m_conn;
-    if (!m_running || !dest.address().is_v6() || !conn || dest != conn->peer() ||
+    if (!m_running || !conn || dest != conn->peer() ||
         conn->is_closed() || conn->is_handshake_done() || m_send_failure_pending) return;
+    const bool ipv6 = dest.address().is_v6();
+    if (!ipv6 && (!m_track_ipv4 || !m_address_preference->ipv4_sticky())) return;
     m_send_failure_pending = true;
-    _log_with_date_time("QuicClientEndpoint: IPv6 handshake send failed: " + tp::string(ec.message().c_str()), Log::INFO);
+    _log_with_date_time(tp::string("QuicClientEndpoint: ") + (ipv6 ? "IPv6" : "IPv4") +
+                        " handshake send failed: " + ec.message().c_str(), Log::INFO);
     // Don't close inside ngtcp2's write stack or while draining the UDP queue.
     boost::asio::post(m_io_context, tp::bind_mem_alloc([this, self = shared_from_this(), conn] {
         if (m_running && conn == m_conn && !conn->is_handshake_done()) conn->close();

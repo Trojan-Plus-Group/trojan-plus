@@ -6,7 +6,7 @@ and configure /etc/hosts:
     127.0.0.1 quic-dual-stack.test quic-dual-loopback.test
     ::1 quic-dual-loopback.test
     2001:db8:7470::1 quic-dual-stack.test
-Integration also needs ip6tables for the local send-error fixture.
+Integration also needs iptables and ip6tables for local loss and send-error fixtures.
 Set QV6_LOG_DIR to keep evidence outside the repository.
 """
 import contextlib
@@ -48,6 +48,7 @@ def unit(work):
 #include <boost/property_tree/json_parser.hpp>
 #include <cassert>
 #include <sstream>
+#include <string_view>
 #include "core/address_preference.h"
 
 bool parse(const char* json) {
@@ -93,6 +94,40 @@ int main() {
     policy.ipv6_succeeded();
     assert(!policy.choose(preferred, true, true, unused).ipv6);
     assert(policy.choose(preferred, false, true, unavailable).ipv6);
+
+    using namespace std::chrono_literals;
+    const auto start = AddressPreference::Clock::time_point{};
+    const auto stick = [](AddressPreference& p, auto now) {
+        assert(p.ipv6_failed(now) == Failure::counted);
+        assert(p.ipv6_failed(now) == Failure::counted);
+        assert(p.ipv6_failed(now) == Failure::fallback);
+    };
+    AddressPreference failures;
+    assert(!failures.ipv4_failed());
+    stick(failures, start);
+    assert(!failures.ipv4_failed() && !failures.ipv4_failed());
+    failures.ipv4_succeeded();
+    assert(!failures.ipv4_failed() && !failures.ipv4_failed());
+    assert(!failures.choose(preferred, true, true, unused, start).ipv6);
+    const auto* reason = failures.ipv4_failed();
+    assert(reason && std::string_view(reason).find("IPv4 failed 3 times") != std::string_view::npos);
+    assert(failures.choose(preferred, true, true, available, start).ipv6);
+    stick(failures, start + 1min);
+    assert(!failures.choose(preferred, true, true, unused, start + 10min).ipv6);
+
+    AddressPreference aged;
+    stick(aged, start);
+    assert(!aged.choose(preferred, true, true, unused, start + 599s).ipv6);
+    assert(!aged.choose(disabled, true, true, unused, start + 600s).ipv6);
+    assert(!aged.choose(preferred, true, false, unused, start + 600s).ipv6);
+    auto choice = aged.choose(preferred, true, true, available, start + 600s);
+    assert(choice.ipv6 && std::string_view(choice.reason) == "prefer_ipv6");
+    assert(std::string_view(choice.expiry_reason).find("600 s") != std::string_view::npos);
+    assert(!aged.choose(preferred, true, true, available, start + 601s).expiry_reason);
+    stick(aged, start + 601s);
+    choice = aged.choose(preferred, true, true, unavailable, start + 1201s);
+    assert(!choice.ipv6 && std::string_view(choice.reason) == "no local IPv6 route");
+    assert(choice.expiry_reason);
 }
 '''.replace("PARSE", assignment))
     exe = work / "preference"
@@ -165,12 +200,12 @@ def integration(binary, work):
                 proc.wait()
 
     @contextlib.contextmanager
-    def server(name, address, port, target_port, gso, ipv6_only=False, quic=True, pipeline=False):
+    def server(name, address, port, target_port, gso, ipv6_only=False, quic=True, pipeline=False, idle_ms=30000):
         cfg = json.loads((FIXTURE / "quic_server_config.json").read_text())
         cfg.update(local_addr=address, local_port=port, remote_port=target_port)
         cfg["ssl"].update(cert=str(FIXTURE / "server.crt"), key=str(FIXTURE / "server.key"))
         cfg["tcp"].update(reuse_port=False, ipv6_only=ipv6_only)
-        cfg["quic"].update(enabled=quic, udp_gso=gso)
+        cfg["quic"].update(enabled=quic, udp_gso=gso, max_idle_timeout_ms=idle_ms, ping_interval_ms=0)
         cfg["experimental"].update(pipeline_num=int(pipeline))
         with start(name, cfg) as (proc, log):
             wait_log(proc, log, "QuicServerEndpoint: listening on UDP" if quic else "trojan plus service .* started")
@@ -252,6 +287,45 @@ def integration(binary, work):
                     tcp_transfer(f"only6-{prefer}", "::1", "[::1]", prefer_ipv6=prefer)
                 print(f"PASS {kind} dual-family and single-family transfers")
 
+    def quic_recovery(target_port, gso, ipv4_action):
+        port = free_port(socket.AF_INET6, "::")
+        name = f"recovery-{gso}-{ipv4_action.lower()}"
+        # OUTPUT drops can surface as send errors. INPUT drops simulate silent loss.
+        chain = "INPUT" if ipv4_action == "DROP" else "OUTPUT"
+        rule4 = [chain, "-d", "127.0.0.1", "-p", "udp", "--dport", str(port), "-j", ipv4_action]
+        rule6 = ["INPUT", "-d", GLOBAL_IPV6, "-p", "udp", "--dport", str(port), "-j", "DROP"]
+        with server(name, "::", port, target_port, gso, idle_ms=10000):
+            proxy, running = client(f"{name}-client", HOST, port, gso)
+            subprocess.run(["ip6tables", "-I", *rule6], check=True)
+            try:
+                with running as (proc, log):
+                    wait_log(proc, log, r"handshake completed \(role=client, peer=127\.0\.0\.1:")
+                    fetch(proxy, target_port)
+                    before = log.read_text(errors="replace")
+                    assert before.count("handshake timeout") == 3, before
+                    assert "(sticky IPv4 fallback)" in before, before
+                    subprocess.run(["iptables", "-I", *rule4], check=True)
+                    started = time.monotonic()
+                    try:
+                        subprocess.run(["ip6tables", "-D", *rule6], check=True)
+                        rule6 = None
+                        # Allow the 10 s negotiated idle timeout plus three handshake deadlines.
+                        wait_log(proc, log, rf"handshake completed \(role=client, peer=\[{GLOBAL_IPV6}\]:", timeout=20)
+                        fetch(proxy, target_port)
+                        elapsed = time.monotonic() - started
+                        after = log.read_text(errors="replace")[len(before):]
+                        failure = "handshake timeout" if ipv4_action == "DROP" else "IPv4 handshake send failed:"
+                        assert after.count(failure) == 3, after
+                        assert after.count("(sticky IPv4 fallback)") == 3, after
+                        assert after.count("IPv4 failed 3 times while in IPv4 fallback, retrying IPv6") == 1, after
+                        assert f"connecting to [{GLOBAL_IPV6}]:{port} (prefer_ipv6)" in after, after
+                    finally:
+                        subprocess.run(["iptables", "-D", *rule4], check=True)
+            finally:
+                if rule6 is not None:
+                    subprocess.run(["ip6tables", "-D", *rule6], check=True)
+        print(f"PASS QUIC IPv4 {ipv4_action} recovers to IPv6 without restart: {elapsed:.3f} s (GSO={gso})")
+
     with http.server.HTTPServer(("127.0.0.1", 0), Target) as target:
         worker = threading.Thread(target=target.serve_forever)
         worker.start()
@@ -297,6 +371,8 @@ def integration(binary, work):
                             fetch(proxy, target_port)
                             wait_log(*srv, r"QuicProxySession: stream \d+ authenticated")
                 print(f"PASS IPv6 blackhole fallback after three timeouts: {elapsed:.3f} s (GSO={gso})")
+                for action in ("DROP", "REJECT"):
+                    quic_recovery(target_port, gso, action)
 
                 # A local reject makes sendto/sendmsg fail without changing routing.
                 port = free_port(socket.AF_INET, "127.0.0.1")
