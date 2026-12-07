@@ -114,11 +114,15 @@ sent) selects a global unicast IPv6 source (`2000::/3`). A single-family server
 uses that family regardless of preference or probe result.
 
 Three consecutive IPv6 failures across client transports make IPv4 the first
-choice for the rest of that client run. TCP connect errors and timeouts, and
-QUIC handshake timeouts and immediate pre-handshake send errors, count toward
-this limit. A successful IPv6 TCP connect or QUIC handshake resets the count
-before the limit is reached. TCP tries one address of the other family in the
-same connection attempt if its first connect fails or times out.
+choice for a dual-family server. TCP connect errors and timeouts, and QUIC
+handshake timeouts and immediate pre-handshake send errors, count toward this
+limit. A successful IPv6 TCP connect or QUIC handshake resets the count before
+the limit is reached. The IPv4 fallback expires after 10 minutes or three
+consecutive IPv4 failures of the same kinds, whichever comes first. A successful
+IPv4 TCP connect or QUIC handshake resets the IPv4 failure count. After expiry,
+the next connection probes the IPv6 route again, with a fresh IPv6 failure count.
+TCP tries one address of the other family in the same connection attempt if its
+first connect fails or times out.
 `tcp.connect_time_out` is in seconds per TCP address; nonpositive disables the
 TCP connect deadline. QUIC changes family on reconnect instead.
 
