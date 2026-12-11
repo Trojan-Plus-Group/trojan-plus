@@ -133,7 +133,8 @@ stages:
         BOOST_VERSION=1_87_0
         
         curl -L -o boost_${BOOST_VERSION}.zip https://archives.boost.io/release/${BOOST_VERSION_DOT}/source/boost_${BOOST_VERSION}.zip
-        unzip -q boost_${BOOST_VERSION}.zip
+        # windows-2022 image dropped unzip from Git Bash in 20261207; use preinstalled 7-Zip
+        7z x -y -bso0 -bsp0 boost_${BOOST_VERSION}.zip
         cd boost_${BOOST_VERSION}
         ./bootstrap.bat
         ./b2 -j$NUMBER_OF_PROCESSORS --with-system --with-program_options variant=release link=static threading=multi runtime-link=static address-model=64
