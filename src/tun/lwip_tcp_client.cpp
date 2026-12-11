@@ -140,17 +140,21 @@ err_t lwip_tcp_client::client_recv_func(struct tcp_pcb*, struct pbuf* p, err_t e
         _assert(length == p->tot_len);
         pbuf_free(p);
         m_sending_len += length;
-        m_tun_session->out_async_send((const uint8_t*)send_buf, length, [this, length](boost::system::error_code ec) {
-            if (ec) {
-                output_debug_info_ec(ec);
-                close_client(true);
-            } else {
-                if (!m_closed) {
-                    tcp_recved(m_pcb, length);
-                    m_sent_len += length;
-                }
-            }
-        });
+        // QUIC can complete a write after the client is released.
+        m_tun_session->out_async_send((const uint8_t*)send_buf, length,
+          [weak = weak_from_this(), length](boost::system::error_code ec) {
+              auto client = weak.lock();
+              if (!client || !client->m_pcb || client->m_closed || client->m_aborted) {
+                  return;
+              }
+              if (ec) {
+                  output_debug_info_ec(ec);
+                  client->close_client(true);
+              } else {
+                  tcp_recved(client->m_pcb, length);
+                  client->m_sent_len += length;
+              }
+          });
     }
 
     return ERR_OK;

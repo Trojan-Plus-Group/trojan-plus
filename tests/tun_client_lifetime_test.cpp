@@ -26,16 +26,23 @@
 #include "tun/tunproxysession.h"
 #include "tun/udplocalforwarder.h"
 
-void tcp_arg(struct tcp_pcb*, void*) {}
+void tcp_arg(struct tcp_pcb* pcb, void* arg) { pcb->callback_arg = arg; }
 void tcp_err(struct tcp_pcb*, tcp_err_fn) {}
-void tcp_recv(struct tcp_pcb*, tcp_recv_fn) {}
+void tcp_recv(struct tcp_pcb* pcb, tcp_recv_fn recv) { pcb->recv = recv; }
 void tcp_sent(struct tcp_pcb*, tcp_sent_fn) {}
 err_t tcp_close(struct tcp_pcb*) { return ERR_OK; }
 void tcp_abort(struct tcp_pcb*) {}
-void tcp_recved(struct tcp_pcb*, u16_t) {}
+int g_null_recved = 0;
+void tcp_recved(struct tcp_pcb* pcb, u16_t) {
+    // A released client must never reach here. The real lwIP dereferences the pcb.
+    if (pcb == nullptr) ++g_null_recved;
+}
 err_t tcp_write(struct tcp_pcb*, const void*, u16_t, u8_t) { return ERR_OK; }
 err_t tcp_output(struct tcp_pcb*) { return ERR_OK; }
-u16_t pbuf_copy_partial(const struct pbuf*, void*, u16_t, u16_t) { return 0; }
+u16_t pbuf_copy_partial(const struct pbuf* p, void* out, u16_t length, u16_t offset) {
+    std::memcpy(out, static_cast<const char*>(p->payload) + offset, length);
+    return length;
+}
 u8_t pbuf_free(struct pbuf*) { return 0; }
 
 // BoringSSL headers vs the container's system libssl.
@@ -193,6 +200,13 @@ template <auto Member> struct RobPassword {
 };
 template struct RobPassword<&Config::password>;
 
+// Padding off keeps this scenario independent of the process-wide capability memo and of write count.
+Config::SSLConfig& rob_ssl(Config&);
+template <auto Member> struct RobSsl {
+    friend Config::SSLConfig& rob_ssl(Config& c) { return c.*Member; }
+};
+template struct RobSsl<&Config::ssl>;
+
 // ClientPadding memoizes the server capability process-wide; a legacy fallback in one scenario would
 // disable padding in the next, so reset it per scenario.
 tp::map<tp::string, bool>& (*rob_capabilities())();
@@ -204,6 +218,52 @@ template struct RobCapabilities<&ClientPadding::capabilities>;
 [[noreturn]] void fail(const char* msg) {
     std::cerr << "FAIL: " << msg << "\n";
     _exit(10);
+}
+
+// Field order: client receives, the proxy write stays pending (QUIC blocked path), the client is
+// closed and released by its owner, then the write completes. A raw-this completion would touch
+// zeroed storage here; the real crash is tcp_recved on a null pcb.
+void delayed_recv_path(bool error) {
+    g_fail_first_write = false;
+    g_transports.clear();
+    g_tasks.clear();
+    g_null_recved = 0;
+    Config config{};
+    rob_password(config)["hash"] = "pw";
+    rob_ssl(config).padding = false;
+    Service service(config, true);
+    auto session = std::make_shared<TUNProxySession>(&service, false);
+    auto pcb = make_pcb();
+    // Zero the storage on release so a stale capture reads m_pcb == nullptr and m_closed == false,
+    // which is what the production crash showed (owner already destroyed the client).
+    alignas(lwip_tcp_client) unsigned char storage[sizeof(lwip_tcp_client)];
+    auto* raw = new (storage) lwip_tcp_client(&pcb, session, {});
+    std::shared_ptr<lwip_tcp_client> client(raw, [](lwip_tcp_client* p) {
+        p->~lwip_tcp_client();
+        std::memset(p, 0, sizeof(lwip_tcp_client));
+    });
+    session->start();
+    drain_tasks();
+    if (g_transports.size() != 1 || !g_transports.back()->pending_read) fail("proxy not connected");
+    auto transport = g_transports.back();
+    transport->fail_next = error;
+
+    char data[] = "DELAYED";
+    pbuf packet{};
+    packet.payload = data;
+    packet.tot_len = packet.len = sizeof(data) - 1;
+    if (!pcb.recv || pcb.recv(pcb.callback_arg, &pcb, &packet, ERR_OK) != ERR_OK) fail("client receive failed");
+    if (g_tasks.size() != 1 || transport->written.find(data) == std::string::npos) fail("write not pending");
+
+    client->close_client(true, true);
+    if (pcb.callback_arg || !session->is_destroyed()) fail("client not released");
+    client.reset();
+    std::cerr << "delayed-recv-" << (error ? "error" : "success") << "-begin\n";
+    drain_tasks();
+    if (g_null_recved != 0) fail("released client called tcp_recved with a null pcb");
+    if (g_transports.size() != 1) fail("pending write completion was not processed");
+    g_transports.clear();
+    std::cerr << "delayed-recv-" << (error ? "error" : "success") << "-ok\n";
 }
 
 void padding_retry_path() {
@@ -300,6 +360,12 @@ int main(int argc, char** argv) {
     }
     if (which == "all" || which == "padding_retry_read") {
         padding_retry_read_path();
+    }
+    if (which == "all" || which == "delayed_recv" || which == "delayed_recv_success") {
+        delayed_recv_path(false);
+    }
+    if (which == "all" || which == "delayed_recv" || which == "delayed_recv_error") {
+        delayed_recv_path(true);
     }
     std::cerr << "tun client lifetime: PASS\n";
     return 0;
