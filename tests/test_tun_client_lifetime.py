@@ -2,7 +2,8 @@
 """Client dies, session destroy must not call the raw-this close callback.
 
 Also: TUNProxySession padded-write failure + legacy retry must not re-enter its start handler.
-Run one scenario with: test_tun_client_lifetime.py [local|proxy|padding_retry]
+Also: a pending proxy write completing after the client is released must not touch the client.
+Run one scenario with: test_tun_client_lifetime.py [local|proxy|padding_retry|padding_retry_read|delayed_recv]
 """
 import os
 from pathlib import Path
