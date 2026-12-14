@@ -465,7 +465,10 @@ void DNSServer::index_addresses(const DNSCache& cache) {
     _guard;
 
     if (cache.is_proxyed()) {
-        const auto expiry = cache.get_cached_time() + cache.get_ttl();
+        const auto cached = cache.get_cached_time();
+        const auto ttl = static_cast<int64_t>(cache.get_ttl());
+        const auto max_expiry = std::numeric_limits<time_t>::max();
+        const time_t expiry = cached > max_expiry - ttl ? max_expiry : static_cast<time_t>(cached + ttl);
         // Replaced answers may still be in use; retain their addresses until expiry.
         for (const auto& ip : cache.get_ips()) {
             auto& indexed = m_proxy_address_expiry[normalize_address(ip)];
