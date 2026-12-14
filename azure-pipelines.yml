@@ -78,17 +78,38 @@ stages:
 
   - job: macOS
     pool:
-      vmImage: macOS-latest
+      # Stay on versioned Intel runners; this organization cannot route macOS-15-arm64.
+      vmImage: macOS-15
     steps:
     - checkout: self
       submodules: recursive
+    - task: Cache@2
+      displayName: Cache installed Boost
+      inputs:
+        # Boost version | Intel image | deployment target | agent OS. Update the key if build flags change.
+        key: 'boost | "1.87.0" | macOS-15 | "10.14" | "$(Agent.OS)"'
+        path: $(Pipeline.Workspace)/boost
+        cacheHitVar: BOOST_CACHE_HIT
+    - bash: |
+        set -euo pipefail
+        cd "$AGENT_TEMPDIRECTORY"
+        curl -fSL --retry 3 -o boost_1_87_0.tar.bz2 https://archives.boost.io/release/1.87.0/source/boost_1_87_0.tar.bz2
+        printf '%s  %s\n' af57be25cb4c4f4b413ed692fe378affb4352ea50fbe294a11ef548f4d527d89 boost_1_87_0.tar.bz2 | shasum -a 256 -c -
+        tar -xf boost_1_87_0.tar.bz2
+        cd boost_1_87_0
+        ./bootstrap.sh --with-libraries=program_options
+        ./b2 -j"$(sysctl -n hw.ncpu)" link=static variant=release threading=multi \
+          cxxflags=-mmacosx-version-min=10.14 linkflags=-mmacosx-version-min=10.14 \
+          --prefix="$(Pipeline.Workspace)/boost" install
+      displayName: Build static Boost.ProgramOptions
+      condition: and(succeeded(), ne(variables['BOOST_CACHE_HIT'], 'true'))
     - script: |
         set -euo pipefail
         set -v
-        brew install boost cmake
         cmake --version | python3 -c 'import re,sys; v=tuple(map(int,re.search(r"(\d+)\.(\d+)",sys.stdin.read()).groups())); assert v >= (3,22), "BoringSSL requires CMake >= 3.22"'
         mkdir build && cd build
-        cmake -DBoost_USE_STATIC_LIBS=ON -DDEFAULT_CONFIG=../config.json -DCMAKE_OSX_DEPLOYMENT_TARGET=10.14 -DENABLE_MIMALLOC=ON ..
+        cmake -DBOOST_ROOT="$(Pipeline.Workspace)/boost" -DBoost_NO_BOOST_CMAKE=ON \
+          -DBoost_USE_STATIC_LIBS=ON -DDEFAULT_CONFIG=../config.json -DCMAKE_OSX_DEPLOYMENT_TARGET=10.14 -DENABLE_MIMALLOC=ON ..
         make -j$(sysctl -n hw.ncpu)
         strip -SXTx trojan
         python3 ../tests/check_dynamic_dependencies.py trojan macos
@@ -231,7 +252,7 @@ stages:
 
   - job: macOS
     pool:
-      vmImage: macOS-latest
+      vmImage: macOS-15
     steps:
     - checkout: self
       submodules: recursive
@@ -281,7 +302,7 @@ stages:
 
   - job: macOS
     pool:
-      vmImage: macOS-latest
+      vmImage: macOS-15
     steps:
     - download: current
       artifact: macOSBinary
